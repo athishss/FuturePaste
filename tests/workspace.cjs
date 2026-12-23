@@ -25,7 +25,7 @@ async function test() {
   })
   browser = await chromium.launch({ channel: process.env.BROWSER || 'chrome', headless: true })
   page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
-  page.setDefaultTimeout(15000)
+  page.setDefaultTimeout(process.env.GITHUB_ACTIONS ? 30000 : 15000)
   page.on('pageerror', (err) => errors.push(err.message))
   const action = (name, val) =>
     page
@@ -378,7 +378,11 @@ async function linked(action, wait, add) {
 }
 test()
   .catch(async (e) => {
-    console.log(errors, e.message)
+    console.error(errors, e.stack)
+    if (process.env.GITHUB_ACTIONS) {
+      const lines = [...e.stack.matchAll(/workspace\.cjs:(\d+):/g)].map((m) => m[1])
+      console.error(`::error file=tests/workspace.cjs,line=${lines[0] || 1}::${e.name} in browser check, lines ${lines.join(', ')}`)
+    }
     if (page) await shot(process.argv.includes('--linked') ? 'linked-failure' : 'failure')
     process.exitCode = 1
   })
