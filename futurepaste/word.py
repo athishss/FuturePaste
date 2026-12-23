@@ -6,6 +6,7 @@ from zipfile import ZipFile
 from lxml import etree
 
 from .core import Problem, check
+from .locations import Locations
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 PART = "word/document.xml"
@@ -127,7 +128,16 @@ def index_body(root):
     return dict(blocks=blocks, part=PART), nodes
 
 
-class Word:
+class Word(Locations):
+    def label(self, item):
+        return item["name"]
+
+    def identity(self, item):
+        return ("paragraph", item["paragraphId"]) if item.get("paragraphId") else None
+
+    def targets(self, index):
+        return {i["anchor"]: i for block in index["blocks"] for i in block["items"] if "anchor" in i}
+
     def inspect(self, raw):
         from .documents import validate_package
 

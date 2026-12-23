@@ -37,6 +37,12 @@ async function test() {
     fs.copyFileSync('samples/evidence/' + src + '.txt', path.join(tmp, 'Inbox', 'arbitrary.txt'))
   await page.goto(url)
   await wait('Choose a .pptx')
+  if (process.argv.includes('--late')) {
+    await late(action, wait, add)
+    assert.deepEqual(errors, [])
+    console.log('Later import, local reuse, exclusions, corrections and undo passed.')
+    return
+  }
   if (process.argv.includes('--discover')) {
     await discover(action, wait, add)
     assert.deepEqual(errors, [])
@@ -175,6 +181,54 @@ async function test() {
   assert.deepEqual(errors, [])
   console.log('Workspace browser checks passed. All HTTP provider responses were offline fixtures.')
 }
+async function late(action, wait, add) {
+  await page.locator('#pptx').setInputFiles('samples/evaluation.pptx')
+  await page.locator('.canvas .slot', { hasText: 'Pending' }).click()
+  await page.locator('#prompt').fill('Show Model B’s final test accuracy.')
+  await wait('2 more places included')
+  await page.locator('#reserve button[type=submit]').click()
+  await wait('3 linked')
+  await action('privacy')
+  await page.locator('#enable').check()
+  await page.locator('#policy button[type=submit]').click()
+  await wait('No AI folders')
+  await action('page', 'Inbox')
+  await action('consent', 1)
+  await action('authorise', 1)
+  await wait('Revoke AI access')
+  add('first')
+  await action('page', 'Review')
+  await wait('Ready for review')
+  await action('apply')
+  await wait('version 2')
+  await action('page', 'Documents')
+  await page.locator('.canvas .slot', { hasText: '94%' }).waitFor()
+  await page.locator('#pptx').setInputFiles('samples/report.docx')
+  await wait('5 linked')
+  await action('page', 'Review')
+  await wait('Previously approved')
+  assert.equal(await page.locator('.proposal .difference').count(), 2)
+  await action('preview')
+  assert.equal(await page.locator('#dialog .surface').count(), 0)
+  assert.equal(await page.locator('#dialog .word-compare .proposed').count(), 2)
+  await page.locator('[data-act=close]').click()
+  await shot('late-import')
+  await action('exclude', '2:b5')
+  await page.locator('[data-do=exclude][data-val="2:b5"]').waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('.proposal .difference').count(), 1)
+  await action('apply')
+  await wait('Undo last change')
+  await action('undo')
+  await wait('version 3')
+  add('correction')
+  await wait('Approve both files')
+  assert.equal(await page.locator('.proposal .difference').count(), 4)
+  await action('apply')
+  await wait('version 4')
+  await action('page', 'Documents')
+  await page.locator('.word-part.linked', { hasText: '89%' }).waitFor()
+}
+
 async function discover(action, wait, add) {
   await page.locator('#pptx').setInputFiles('samples/report.docx')
   await wait('Word document')
@@ -366,7 +420,9 @@ async function linked(action, wait, add) {
   fs.writeFileSync(path.join(tmp, 'Inbox', 'arbitrary.txt'), 'Library opening hours vary by weekday.')
   await wait('Local filter found no matching passage')
   await action('page', 'Documents')
+  await wait('Word document')
   await page.locator('#pptx').setInputFiles('samples/bullets.pptx')
+  await wait('bullets.pptx')
   const bullet = page.locator('.canvas .slot', { hasText: 'Awaiting results' })
   await bullet.click()
   assert.equal(await page.locator('.destination').count(), 1)
@@ -381,7 +437,9 @@ test()
     console.error(errors, e.stack)
     if (process.env.GITHUB_ACTIONS) {
       const lines = [...e.stack.matchAll(/workspace\.cjs:(\d+):/g)].map((m) => m[1])
-      console.error(`::error file=tests/workspace.cjs,line=${lines[0] || 1}::${e.name} in browser check, lines ${lines.join(', ')}`)
+      console.error(
+        `::error file=tests/workspace.cjs,line=${lines[0] || 1}::${e.name} in browser check, lines ${lines.join(', ')}`,
+      )
     }
     if (page) await shot(process.argv.includes('--linked') ? 'linked-failure' : 'failure')
     process.exitCode = 1

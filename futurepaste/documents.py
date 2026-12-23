@@ -11,11 +11,18 @@ from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.oxml.ns import qn
 
 from .core import Problem, check
+from .locations import Locations
 from .picture_parts import patch_parts, picture_item
 from .word import Word
 
 
 class DocumentAdapter(Protocol):
+    def targets(self, index: dict) -> dict: ...
+    def label(self, item: dict) -> str: ...
+    def identity(self, item: dict) -> tuple | None: ...
+    def preview(self, item: dict, value: str | dict) -> dict: ...
+    def signature(self, item: dict, text=None) -> str: ...
+    def remap(self, current, incoming, active_sig, original_sig, incoming_sig, unchanged) -> dict: ...
     def inspect(self, raw: bytes) -> dict: ...
     def render(self, raw: bytes, index: dict, replacements: dict[str, str | bytes]) -> bytes: ...
 
@@ -186,14 +193,8 @@ def slide_index(slide, ordinal):
 
 
 def targets(index):
-    if "blocks" in index:
-        return {i["anchor"]: i for block in index["blocks"] for i in block["items"] if "anchor" in i}
-    return {
-        item["anchor"]: {**item, "part": slide["part"], "slide": slide["number"]}
-        for slide in index["slides"]
-        for item in slide["items"]
-        if item.get("anchor")
-    }
+    # Earlier saved indexes predate the adapter field.
+    return ADAPTERS[index.get("adapter", "docx" if "blocks" in index else "pptx")].targets(index)
 
 
 def replace_text(root, target, value):
@@ -264,7 +265,23 @@ def validate_package(z):
             )
 
 
-class PowerPoint:
+class PowerPoint(Locations):
+    def label(self, item):
+        return f"Slide {item['slide']} \u00b7 {item['name']}"
+
+    def identity(self, item):
+        if item.get("shape") and "row" not in item and "line" not in item:
+            return "shape", item["anchor"]
+        return None
+
+    def targets(self, index):
+        return {
+            item["anchor"]: {**item, "part": slide["part"], "slide": slide["number"]}
+            for slide in index["slides"]
+            for item in slide["items"]
+            if item.get("anchor")
+        }
+
     def inspect(self, raw):
         try:
             with ZipFile(BytesIO(raw)) as z:
@@ -272,6 +289,7 @@ class PowerPoint:
             doc = Presentation(BytesIO(raw))
             check(0 < len(doc.slides) <= 250, "Choose a PowerPoint deck with 1–250 slides.")
             index = dict(
+                adapter="pptx",
                 w=doc.slide_width.pt,
                 h=doc.slide_height.pt,
                 slides=[slide_index(s, i) for i, s in enumerate(doc.slides, 1)],

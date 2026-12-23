@@ -34,6 +34,7 @@ jobs:
       - run: npx playwright install chromium
       - run: node tests/workspace.cjs --discover
       - run: node tests/workspace.cjs --linked
+      - run: node tests/workspace.cjs --late
       - run: node tests/workspace.cjs
       - run: node tests/browser.cjs
     # Tests run against generated inputs and a local HTTP fixture only.

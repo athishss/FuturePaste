@@ -1,7 +1,12 @@
 import { $, dialog, api, modal, esc, notify } from './common.js'
 
 export function editAnswer({ match, reservation, did, versions, location, groupDetails, run, refresh }) {
-  const original = { id: match.id, version: versions[did], versions }
+  const original = {
+    id: match.id,
+    version: versions[did],
+    versions,
+    revisions: { [match.id]: match.revision },
+  }
   const endpoint = '/api/documents/' + did + '/review'
   const evidence = `<h3>${esc(reservation.instruction)}</h3>
     <p>${esc(match.name)} · ${esc(match.state)} · ${esc(match.reason)}</p>

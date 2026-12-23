@@ -21,6 +21,12 @@ Double-click **Start FuturePaste.cmd**. Keep the console open. Use the private a
 
 Discovery checks field labels, table headings, slide captions and identical supported pictures with the same crop. A number by itself never links two places. For a narrow class of two-row results tables it can also fill an explicit comparison placeholder if the quotes support both percentages. It cannot infer all narrative dependencies or recalculate arbitrary formulas. See [the pilot notes](docs/pilot.md) for the boundaries and outstanding work.
 
+### Opening another file later
+
+New single-selection requests with discovery enabled keep looking for matches when you import another working copy. If you open the report after requesting a slide result, you can see the linked places in the report without entering a second instruction. **Exclude this place** removes an unwanted new link. If two requests claim one place, it stays unlinked.
+
+If evidence is still pending, review the expanded group together. If you already approved a verified result and its source is still current, the new file gets a separate **Previously approved** preview. Approve it to update just that copy. Undo restores just that copy and keeps the links for future corrections. Undo dependent changes first if you later want to undo the original approval. A correction needs a fresh group review. An answer you typed, dismissed or undid is never automatically reused.
+
 With AI disabled, import, selection, saved reservations, local monitoring, history and downloads still work. AI interpretation, semantic matching and generation require a configured provider and explicit permission. There is no simulated response mode in the application.
 
 ## Optional live AI
@@ -88,6 +94,7 @@ $env:PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
 node tests/workspace.cjs
 node tests/workspace.cjs --linked
 node tests/workspace.cjs --discover
+node tests/workspace.cjs --late
 node tests/browser.cjs
 ```
 

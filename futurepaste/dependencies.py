@@ -154,7 +154,14 @@ def discover(docs, did, key, instruction, occupied):
                         item["kind"] == "Picture"
                         and (d, k) not in occupied
                         and (d, k) != (did, key)
-                        and image_id(doc, k, item) == media
+                        and (
+                            image_id(doc, k, item) == media
+                            or (
+                                seed.get("imageIdentity")
+                                and k not in doc["overlay"]
+                                and item.get("imageIdentity") == seed["imageIdentity"]
+                            )
+                        )
                     ):
                         output[d, k] = {
                             "reason": "Same picture and crop"

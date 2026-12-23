@@ -3,6 +3,7 @@ import { $, main, dialog, esc, date, icon, api, download, notify, modal, failure
 import { discovery } from './related.js'
 import { editAnswer } from './typed.js'
 import { reviewLatest } from './refresh.js'
+import { office } from './office.js'
 const related = discovery()
 let data,
   page = 'Documents',
@@ -27,8 +28,7 @@ let stamp = ''
 const versions = () => Object.fromEntries(data.documents.map((d) => [d.id, d.version]))
 const fileName = (id) => data.documents.find((d) => d.id === id)?.name || 'Document ' + id
 const keyOf = (did, local) => did + ':' + local
-const locationText = (t) =>
-  t.slide ? 'Slide ' + t.slide + ' · ' + (t.line !== undefined ? t.name : t.kind) : t.name
+const locationText = (t) => office[fileCache.get(t.doc).adapter].location(t)
 const fingerprint = (workspace) =>
   JSON.stringify(workspace, (name, value) => (name === 'structure' ? null : value))
 function indexWorkspace(payload) {
@@ -42,7 +42,7 @@ function indexWorkspace(payload) {
   for (const key of fileCache.keys()) if (!keep.has(key)) fileCache.delete(key)
   for (const doc of [payload.doc, ...payload.related]) {
     doc.elements = new Map()
-    const sections = doc.structure.blocks ?? doc.structure.slides
+    const sections = office[doc.adapter].sections(doc)
     for (const block of sections)
       for (const item of block.items) {
         if (!item.anchor) continue
@@ -70,7 +70,7 @@ function indexWorkspace(payload) {
   return payload
 }
 const docOf = (key) => fileCache.get(Number(key.split(':')[0]))
-const find = (key) => docOf(key).elements.get(key)
+const find = (key) => docOf(key)?.elements.get(key)
 const value = (t) => (t.kind === 'Picture' ? t.name : (fileCache.get(t.doc)?.overlay[t.anchor] ?? t.text))
 function captureVersions() {
   for (const key of selected) {
@@ -101,8 +101,9 @@ function pictureTag(digest, original = '') {
 }
 function difference(key, v, proof) {
   const t = find(key)
-  const reason = owner(key)?.targets.find((item) => item.anchor === key)?.reason
-  const title = `<small>${t.slide ? 'Slide ' + t.slide + ' · ' : ''}${esc(t.name)}</small>${reason ? '<small class="auto-label">Found locally · ' + esc(reason) + '</small>' : ''}`
+  const slot = owner(key)?.targets.find((item) => item.anchor === key)
+  const reason = slot?.reason
+  const title = `<small>${t.slide ? 'Slide ' + t.slide + ' · ' : ''}${esc(t.name)}</small>${reason ? '<small class="auto-label">Found locally · ' + esc(reason) + '</small>' : ''}${slot?.added ? btn('exclude', 'Exclude this place', '', 'text secondary', key) : ''}`
   if (t.kind === 'Picture')
     return `<div class="difference">${title}<div class="picture-diff">${pictureTag(docOf(key).overlay[key]?.picture, t.picture)}${icon('chevron')}${pictureTag(v.picture)}</div></div>`
   const label = proof
@@ -331,7 +332,8 @@ function panel() {
     <p class="note">Review changes before they apply. Only text you explicitly include can be shared as context.</p>
     <div class="save-request">${btn('switch', 'Link another file', 'link', 'text secondary full')}
     <button class="primary full" type="submit">${icon('check')}${linkTo ? 'Update reservation' : 'Create reservation'}</button></div></form>`
-  $('#requests').innerHTML = `<h2>${icon('link', 19)} Request here</h2>${selected.length ? edit : empty}
+  $('#requests').innerHTML =
+    `<h2>${icon('link', 19)} Request here</h2>${selected.length ? edit : empty}${data.linkNotes.map((note) => '<p class="info">' + esc(note) + '</p>').join('')}
     ${disabled ? `<div class="info"><b>${status()}</b><p>Save reservations locally. AI interpretation, matching and suggested updates are paused.</p>${btn('privacy', 'AI settings', 'chevron', 'text secondary')}</div>` : !data.folders.some((f) => f.cloud) ? `<div class="info">Authorise a folder in the inbox to start matching.</div>` : ''}
     <h3 class="r-head">Reservations <span class="count">${list.length}</span></h3>
     ${
@@ -490,21 +492,7 @@ function previewChange(m) {
     .map(([id, edits]) => {
       const doc = fileCache.get(id)
       const title = `<h3 class="file-heading">${esc(doc.name)} · v${doc.version}</h3>`
-      if (doc.adapter === 'docx') {
-        return (
-          title +
-          `<div class="comparison word-compare"><div>Current${wordPage(doc, true)}</div><div>Proposed${wordPage(doc, true, m.changes)}</div></div>`
-        )
-      }
-      return (
-        title +
-        [...new Set(edits.map(([key]) => find(key).slide))]
-          .map((n) => {
-            const slide = doc.structure.slides[n - 1]
-            return `<h3>Slide ${n}</h3><div class="comparison"><div>Current${slideMap(slide, true, {}, doc)}</div><div>Proposed${slideMap(slide, true, m.changes, doc)}</div></div>`
-          })
-          .join('')
-      )
+      return title + office[doc.adapter].preview(doc, edits, m.changes, { wordPage, slideMap })
     })
     .join('')
   modal(
@@ -555,14 +543,20 @@ function review() {
      .map((id) => {
        const group = rows.filter((x) => x.source === id),
          s = group[0]
-       const ready = group.filter((x) => x.state === 'ready' && x.enabled)
+       const ready = group.filter((x) => x.state === 'ready' && x.enabled && x.id > 0)
        return `<section class="panel block"><div class="item"><div><h2>${esc(s.name)}</h2><small>${esc(folder(s.folder).path)} · ${date(s.seen)} · SHA-256 ${s.digest.slice(0, 12)}</small></div>
    ${ready.length > 1 ? btn('all', 'Approve ' + ready.length + ' requests', 'check', 'primary', ready.map((x) => x.id).join(',')) : ''}</div>
    ${group
      .map((m) => {
        const actionable = Object.keys(m.changes).length > 0 && m.enabled
        const label =
-         m.state === 'ready' ? (m.evidence_type === 'corrected' ? 'Correction' : 'Ready for review') : m.state
+         m.evidence_type === 'reused'
+           ? 'Previously approved'
+           : m.state === 'ready'
+             ? m.evidence_type === 'corrected'
+               ? 'Correction'
+               : 'Ready for review'
+             : m.state
        return `<div class="proposal">
        <span class="badge ${m.state === 'ready' ? 'good' : 'warn'}">${esc(label)}</span>
        <h3>${esc(instruction(m.reservation).instruction)}</h3><p>${esc(m.reason)}</p>
@@ -599,6 +593,12 @@ function review() {
    )
    .join('')}</section>`
 }
+const imports = []
+function acceptFile(file) {
+  if (!file) return
+  if (busy) imports.push(file)
+  else run(() => upload(file))
+}
 async function run(fn) {
   if (busy) return
   busy = true
@@ -612,6 +612,7 @@ async function run(fn) {
     failure(e)
   } finally {
     busy = false
+    if (imports.length) acceptFile(imports.shift())
   }
 }
 async function choose(id, view = 'Documents', keep = false) {
@@ -634,6 +635,9 @@ async function decide(action, ids = [], resolve = false) {
   await api(`/api/documents/${active}/review`, {
     action,
     ids,
+    revisions: Object.fromEntries(
+      data.matches.filter((m) => ids.includes(m.id)).map((m) => [m.id, m.revision]),
+    ),
     resolve,
     id: ids[0],
     version: data.doc.version,
@@ -794,6 +798,13 @@ async function handle(action, v) {
     <div class="footer">${btn('close', 'Cancel')}${btn('authorise', folder(id).cloud ? 'Save permissions' : 'Allow this folder', 'check', 'primary', id)}</div>`,
     )
   }
+  if (action === 'exclude') {
+    const r = owner(v)
+    await api('/api/reservations/' + r.id, { action: 'exclude', anchor: v, revision: r.revision })
+    dialog.close()
+    await refresh()
+    notify('Excluded from future updates. Approved text and pictures stay in place.')
+  }
   if (action === 'typeAnswer') {
     const match = data.matches.find((m) => m.id === id)
     editAnswer({
@@ -837,12 +848,12 @@ $('#latest').onchange = (e) => {
 $('#pptx').onchange = (e) => {
   const file = e.target.files[0]
   e.target.value = ''
-  run(() => upload(file))
+  acceptFile(file)
 }
 document.addEventListener('dragover', (e) => e.preventDefault())
 document.addEventListener('drop', (e) => {
   e.preventDefault()
-  if (!dialog.open) run(() => upload(e.dataTransfer.files[0]))
+  if (!dialog.open) acceptFile(e.dataTransfer.files[0])
 })
 document.addEventListener('click', (e) => {
   const button = e.target.closest('[data-do]')

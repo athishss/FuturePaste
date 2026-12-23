@@ -7,7 +7,7 @@ from threading import Thread
 
 from flask import Blueprint, render_template, request, send_file
 
-from . import engine, refresh
+from . import engine, late, refresh
 from .core import check, database
 from .sources import LocalFolders
 from .worker import Processor
@@ -106,7 +106,7 @@ def routes(workspace):
         file = request.files.get("file")
         check(file and file.filename, "Choose a Word document or PowerPoint presentation.")
         with database(path, True) as db:
-            return dict(id=engine.add_document(db, file.filename, file.read()))
+            return dict(id=engine.add_document(db, file.filename, file.read(), watcher=workspace.source))
 
     @bp.post("/api/documents/<int:did>/refresh")
     def replace_document(did):
@@ -141,12 +141,18 @@ def routes(workspace):
             kind = body().get("kind")
             if kind == "word":
                 raw = (Path(__file__).parents[1] / "samples" / "report.docx").read_bytes()
-                return dict(id=engine.add_document(db, "Evaluation report · Example.docx", raw))
+                return dict(
+                    id=engine.add_document(
+                        db, "Evaluation report · Example.docx", raw, watcher=workspace.source
+                    )
+                )
             picture = kind == "picture"
             source = "atlas.pptx" if picture else "evaluation.pptx"
             title = "Atlas chart" if picture else "Model evaluation"
             data = (Path(__file__).parents[1] / "samples" / source).read_bytes()
-            return dict(id=engine.add_document(db, title + " · Example.pptx", data))
+            return dict(
+                id=engine.add_document(db, title + " · Example.pptx", data, watcher=workspace.source)
+            )
 
     @bp.post("/api/documents/<int:did>/discover")
     def discover(did):
@@ -171,6 +177,8 @@ def routes(workspace):
         with database(path, True) as db:
             if action == "cancel":
                 engine.cancel(db, rid)
+            elif action == "exclude":
+                late.exclude(db, rid, body())
             else:
                 check(action == "retry", "Unknown action.")
                 db.execute("UPDATE reservations SET error='' WHERE id=?", (rid,))
@@ -182,7 +190,15 @@ def routes(workspace):
         data = body()
         with database(path, True) as db:
             action = data.get("action")
-            if action == "apply":
+            ids = data.get("ids") if action == "apply" else [data.get("id")]
+            if (
+                action in ("apply", "decline")
+                and isinstance(ids, list)
+                and any(type(i) is int and i < 0 for i in ids)
+            ):
+                check(len(ids) == 1, "Review one new file at a time.")
+                late.decide(db, did, data, workspace.source, ids[0])
+            elif action == "apply":
                 engine.apply(db, did, data, workspace.source)
             elif action in ("preview-typed", "apply-typed"):
                 return engine.typed_review(db, did, data, workspace.source)

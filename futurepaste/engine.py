@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from . import dependencies
+from . import dependencies, late
 from .core import Problem, check, database, now
 from .documents import ADAPTERS, targets
 from .evidence import check_value
@@ -55,7 +55,7 @@ def initialise(path, provider):
     inbox = path.parent / "Inbox"
     inbox.mkdir(exist_ok=True)
     with database(path, True) as db:
-        for sql in SCHEMA.split(";"):
+        for sql in (SCHEMA + late.SCHEMA).split(";"):
             if sql.strip():
                 db.execute(sql)
         db.execute(
@@ -157,17 +157,20 @@ def configure(db, body, provider):
         db.execute("UPDATE privacy SET epoch=epoch+1")
 
 
-def add_document(db, name, raw, adapter=None):
+def add_document(db, name, raw, adapter=None, *, watcher=None):
     adapter = adapter or Path(name).suffix.lower().lstrip(".")
     check(
         adapter in ADAPTERS and name.lower().endswith("." + adapter) and raw,
         "Choose a PowerPoint .pptx or Word .docx file.",
     )
     index = ADAPTERS[adapter].inspect(raw)
-    return db.execute(
+    did = db.execute(
         "INSERT INTO documents(name,adapter,original,digest,structure) VALUES(?,?,?,?,?)",
         (Path(name).name, adapter, raw, fingerprint(raw), json.dumps(index)),
     ).lastrowid
+    if watcher is not None:
+        late.on_import(db, did, watcher)
+    return did
 
 
 def document(db, did, *, include_structure=True):
@@ -365,6 +368,8 @@ def reserve(db, did, body):
             slot["context"] = docs[d]["overlay"].get(key, elements[d][key]["text"])[:300]
         saved.append(slot)
         occupied.add((d, key))
+    if body.get("discover") is True and len(body["targets"]) == 1:
+        saved[0]["discover"] = True
     check(
         len(set(output_slots(saved))) <= 12,
         "Use up to 12 distinct output formats and contexts. Repeated outputs can share a format.",
@@ -455,6 +460,7 @@ def proposals(db, did):
         r = dict(row)
         request = r.pop("instruction")
         selected = json.loads(r.pop("targets"))
+        r["revision"] = fingerprint(row["targets"].encode())
         r["changes"] = json.loads(r["changes"])
         r["quotes"] = json.loads(r["quotes"])
         r["labels"] = {}
@@ -578,6 +584,7 @@ def apply(db, did, body, adapter, *, typed=None):
             409,
         )
         edits = json.loads(row["changes"])
+        late.check_preview(body, mid, row)
         selected = json.loads(row["targets"])
         check(
             edits and set(edits) <= {t["anchor"] for t in selected}, "A complete proposal is required.", 409
@@ -678,6 +685,14 @@ def undo(db, did, body):
     check(last, "There is no matching version to undo.", 409)
     check(not last["sealed"], "A refreshed file closed this undo history. Use its saved copy.", 409)
     rows = db.execute("SELECT * FROM changesets WHERE batch=?", (last["batch"],)).fetchall()
+    for mid in json.loads(last["approvals"]):
+        check(
+            not db.execute(
+                "SELECT 1 FROM extra_reviews WHERE parent=? AND state='applied'", (mid,)
+            ).fetchone(),
+            "Undo the dependent update in the newer file first.",
+            409,
+        )
     for step in rows:
         d = step["doc"]
         doc = document(db, d, include_structure=False)
@@ -693,6 +708,9 @@ def undo(db, did, body):
         )
     db.execute("UPDATE changesets SET undone=? WHERE batch=?", (now(), last["batch"]))
     for mid in json.loads(last["approvals"]):
+        if mid < 0:
+            db.execute("UPDATE extra_reviews SET state='undone' WHERE id=?", (-mid,))
+            continue
         db.execute("UPDATE matches SET state='undone' WHERE id=?", (mid,))
         db.execute(
             """UPDATE matches SET state='conflict',reason='The previous document change was undone. Check this replacement.'
@@ -739,8 +757,17 @@ def state(db, did, provider, watcher, *, include_structure=True):
     if not docs:
         return base
     did = did or docs[0]["id"]
+    extra = late.pending(db, watcher)
+    base["pendingTotal"] += len(extra)
+    for d in docs:
+        d["pending"] += sum(m["doc"] == d["id"] for m in extra)
     requests = [
-        {**r, "targets": json.loads(r["targets"]), "plan": json.loads(r["plan"] or "null")}
+        {
+            **r,
+            "revision": late.revision(r),
+            "targets": json.loads(r["targets"]),
+            "plan": json.loads(r["plan"] or "null"),
+        }
         for r in db.execute(
             """SELECT r.* FROM reservations r JOIN reservation_docs x ON x.reservation=r.id
                       WHERE x.doc=? ORDER BY r.id DESC""",
@@ -757,6 +784,7 @@ def state(db, did, provider, watcher, *, include_structure=True):
         )
     ]
     linked = {t["doc"] for r in requests for t in r["targets"] if "doc" in t} - {did}
+    linked.update(r["doc"] for r in requests if r["doc"] != did)
     return {
         "related": [document(db, d, include_structure=include_structure) for d in sorted(linked)],
         **base,
@@ -768,6 +796,9 @@ def state(db, did, provider, watcher, *, include_structure=True):
             )
         ],
         "reservations": requests,
-        "matches": proposals(db, did),
+        "linkNotes": [
+            r["message"] for r in db.execute("SELECT message FROM link_notes WHERE doc=?", (did,))
+        ],
+        "matches": [m for m in extra if m["doc"] == did] + proposals(db, did),
         "history": history,
     }
