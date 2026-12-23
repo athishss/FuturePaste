@@ -4,7 +4,7 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
-from . import engine
+from . import dependencies, engine
 from .core import check, now
 from .documents import ADAPTERS, targets
 from .sources import fingerprint
@@ -16,17 +16,13 @@ def describe(item, text):
     return f"{prefix}{item['name']} · {summary or item['kind']}"
 
 
-def signature(item, value):
-    # A matching position alone can refer to a different paragraph or cell after edits.
+def signature(item, text=None):
+    """Compare a value independently of its address, including picture bytes and crop."""
     if item["kind"] == "Picture":
-        return (
-            ("Picture", fingerprint(item["picture"].encode()))
-            if item.get("picture") and not isinstance(value, dict)
-            else None
+        return "image:" + item.get(
+            "imageIdentity", "empty" if not item.get("picture") else fingerprint(item["picture"].encode())
         )
-    if not value.strip():
-        return None
-    return item["kind"], value.strip()
+    return "text:" + fingerprint((item["text"] if text is None else text).encode())
 
 
 def identity(item):
@@ -64,43 +60,73 @@ def inspect(db, did, filename, raw, decision=None):
             members.add(d)
             if d == did:
                 required[local] = req
+    # A refreshed file can already contain a flattened approval. Remember the
+    # original even then, so a later import of an older draft cannot erase it.
+    origins = {
+        row["anchor"]: row for row in db.execute("SELECT * FROM refresh_origins WHERE doc=?", (did,))
+    }
+    approved = {k: json.loads(r["approved"]) for k, r in origins.items()}
+    approved.update(doc["overlay"])
+    for key in approved:
+        required.setdefault(key, None)
+    rendered = current
+    backup = None
+    if any(isinstance(v, dict) for v in doc["overlay"].values()):
+        _, backup = engine.working_copy(db, did)
+        rendered = targets(ADAPTERS[doc["adapter"]].inspect(backup))
+    incoming_sig = {k: signature(v) for k, v in incoming.items()}
+    original_sig = {k: origins[k]["original"] if k in origins else signature(v) for k, v in current.items()}
+    active_sig = {k: signature(rendered[k], approved.get(k)) for k in current}
     versions = {d: engine.document(db, d, include_structure=False)["version"] for d in sorted(members)}
     digest = fingerprint(raw)
-    review = fingerprint(json.dumps([did, versions, requests, filename, digest], sort_keys=True).encode())
+    review = fingerprint(
+        json.dumps(["three-way-v1", did, versions, requests, filename, digest], sort_keys=True).encode()
+    )
     if decision is None:
-        by_value = defaultdict(list)
-        old_counts = defaultdict(int)
+        by_value = defaultdict(set)
+        old_keys = defaultdict(set)
         by_id = defaultdict(list)
         old_ids = defaultdict(int)
         for k, item in incoming.items():
-            by_value[signature(item, item["text"])].append(k)
+            by_value[(item["kind"], incoming_sig[k])].add(k)
             by_id[identity(item)].append(k)
         for k, item in current.items():
-            old_counts[signature(item, doc["overlay"].get(k, item["text"]))] += 1
+            for sig in (active_sig[k], original_sig[k]):
+                old_keys[(item["kind"], sig)].add(k)
             old_ids[identity(item)] += 1
         rows = []
         for key, req in required.items():
             item = current[key]
-            value = doc["overlay"].get(key, item["text"])
-            sig = signature(item, value)
-            choices = by_value.get(sig, [])
-            match = choices[0] if sig and len(choices) == old_counts[sig] == 1 else None
+            value = approved.get(key, item["text"])
             stable = identity(item)
+            known = {active_sig[key], original_sig[key]}
+            candidates = set()
+            for sig in known:
+                pair = (item["kind"], sig)
+                if len(old_keys[pair]) == 1 and sig not in ("image:empty", "text:" + fingerprint(b"")):
+                    candidates.update(by_value[pair])
+            match = next(iter(candidates)) if len(candidates) == 1 else None
             if stable and by_id.get(stable):
-                # If the ID survived but the content changed, do not chase the old text elsewhere.
                 same = by_id[stable]
                 match = (
-                    same[0] if sig and len(same) == old_ids[stable] == 1 and same[0] in choices else None
+                    same[0]
+                    if len(same) == old_ids[stable] == 1 and incoming_sig[same[0]] in known
+                    else None
                 )
+            if digest == doc["digest"] and key in incoming:
+                match = key
             rows.append(
                 dict(
                     key=key,
-                    instruction=req["instruction"],
+                    instruction=req["instruction"] if req else "Previously approved edit",
+                    stopped=req is None,
                     label=describe(item, value),
                     suggested=match,
                     picture=item["kind"] == "Picture",
                     preview=item.get("picture") if not isinstance(value, dict) else None,
                     digest=value["picture"] if isinstance(value, dict) else None,
+                    original=original_sig[key],
+                    approved=active_sig[key] if key in approved else None,
                 )
             )
         return dict(
@@ -113,6 +139,7 @@ def inspect(db, did, filename, raw, decision=None):
                     label=describe(item, item["text"]),
                     picture=item["kind"] == "Picture",
                     preview=item.get("picture"),
+                    signature=incoming_sig[k],
                 )
                 for k, item in incoming.items()
             ],
@@ -124,8 +151,15 @@ def inspect(db, did, filename, raw, decision=None):
     )
     mapping = decision.get("mapping")
     check(isinstance(mapping, dict) and set(mapping) == set(required), "Map every active destination.")
+    choices = decision.get("choices", {})
+    check(isinstance(choices, dict), "Choose how to resolve each conflict.")
+    conflicts = set()
+    kept = {}
+    overlay = {}
     taken = set()
     for old, new in mapping.items():
+        if new is None and required[old] is None:
+            continue
         check(
             isinstance(new, str) and new in incoming and new not in taken,
             "Choose distinct, editable destinations.",
@@ -135,8 +169,29 @@ def inspect(db, did, filename, raw, decision=None):
             "Match pictures to pictures and text to text.",
         )
         taken.add(new)
+        if old not in approved:
+            continue
+        received = incoming_sig[new]
+        if received not in (active_sig[old], original_sig[old]):
+            conflicts.add(old)
+            check(
+                choices.get(old) in ("incoming", "approved"),
+                "Choose the incoming edit or the approved value for each conflict.",
+            )
+            if choices[old] == "incoming":
+                continue
+        if received != active_sig[old]:
+            overlay[new] = approved[old]
+        kept[new] = (original_sig[old], json.dumps(approved[old]))
+    check(set(choices) == conflicts, "Resolve only the conflicting values.")
 
-    old_name, backup = engine.working_copy(db, did)
+    if backup is None:
+        _, backup = engine.working_copy(db, did)
+    old_name = doc["name"]
+    db.execute("DELETE FROM refresh_origins WHERE doc=?", (did,))
+    db.executemany(
+        "INSERT INTO refresh_origins VALUES(?,?,?,?)", [(did, k, *record) for k, record in kept.items()]
+    )
     db.execute(
         "INSERT INTO backups(doc,version,name,content,created) VALUES(?,?,?,?,?)",
         (did, doc["version"], old_name, backup, now()),
@@ -155,6 +210,15 @@ def inspect(db, did, filename, raw, decision=None):
                 del t["context"]
                 shared = True
             new = mapping[key]
+            if "frame" in t and new not in overlay:
+                # Future revisions must preserve the reviewed label, even if it was edited outside the app.
+                fresh = dependencies.frame(incoming[new]["text"])
+                if fresh:
+                    t["frame"] = fresh[1]
+                else:
+                    t.pop("frame")
+            if t.get("reason") and (choices.get(key) == "incoming" or new != key):
+                t["reason"] = "Location reviewed during file refresh"
             if "local" in t:
                 t.update(local=new, anchor=f"{did}:{new}")
             else:
@@ -171,8 +235,10 @@ def inspect(db, did, filename, raw, decision=None):
             (req["id"],),
         )
     db.execute(
-        """UPDATE documents SET name=?,original=?,digest=?,structure=?,overlay='{}',version=version+1
+        """UPDATE documents SET name=?,original=?,digest=?,structure=?,overlay=?,version=version+1
                   WHERE id=?""",
-        (Path(filename).name, raw, digest, json.dumps(structure), did),
+        (Path(filename).name, raw, digest, json.dumps(structure), json.dumps(overlay), did),
     )
-    return dict(id=did, version=doc["version"] + 1)
+    if overlay:
+        engine.working_copy(db, did)
+    return dict(id=did, version=doc["version"] + 1, carried=len(overlay))

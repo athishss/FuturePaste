@@ -1,6 +1,7 @@
 """Patch one picture reference without mutating shared media or other slide shapes."""
 
 import posixpath
+from hashlib import sha256
 from io import BytesIO
 
 from lxml import etree
@@ -41,6 +42,7 @@ def picture_item(shape, base, allowed, anchor):
                     )
                 )
             base["picture"] = thumbnail(image)
+            base["imageIdentity"] = sha256(shape.image.blob).hexdigest() + repr((left, top, right, bottom))
         except Exception:
             return True
         # Avoid embedded media, alternate images and non-rectangular masks.

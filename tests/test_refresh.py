@@ -110,7 +110,56 @@ def test_refresh_requires_distinct_choices_exact_file_and_current_review(tmp_pat
     picked = mapping(upload_latest(f, incoming))
     picked["mapping"].update({"b5": "b5", "b3/r2c1": "b3/r2c1"})
     upload_latest(f, incoming, picked)
-    assert export(f) == incoming
+    assert Document(BytesIO(export(f))).tables[0].cell(2, 1).text == "94%"
+    assert Document(BytesIO(export(f))).paragraphs[-1].text == d.paragraphs[-1].text
+
+
+def test_original_after_approved_and_flattened_file_carries_forward(tmp_path):
+    f = Pilot(tmp_path)
+    linked(f)
+    review(f, 1)
+    before = export(f)
+    for incoming in [before, WORD, revised(), WORD]:
+        preview = upload_latest(f, incoming)
+        saved = upload_latest(f, incoming, mapping(preview))
+        assert saved["carried"] == (0 if incoming == before else 2)
+        doc = Document(BytesIO(export(f)))
+        assert doc.tables[0].cell(2, 1).text == "94%"
+        assert "Model B reached 94%" in [p.text for p in doc.paragraphs]
+        f.restart()
+
+
+def test_divergent_edit_requires_explicit_conflict_resolution(tmp_path):
+    f = Pilot(tmp_path)
+    linked(f)
+    review(f, 1)
+    original = export(f)
+    doc = Document(BytesIO(WORD))
+    doc.tables[0].cell(2, 1).text = "77%"
+    doc.paragraphs[4].text = "I wrote this."
+    incoming = save(doc)
+    decision = mapping(upload_latest(f, incoming))
+    decision["mapping"].update({"b3/r2c1": "b3/r2c1", "b5": "b5"})
+    upload_latest(f, incoming, decision, 400)
+    assert export(f) == original and not word(f)["backups"]
+    decision["choices"] = {"b3/r2c1": "approved", "b5": "incoming"}
+    upload_latest(f, incoming, decision)
+    updated = Document(BytesIO(export(f)))
+    assert updated.tables[0].cell(2, 1).text == "94%"
+    assert updated.paragraphs[4].text == "I wrote this."
+
+
+def test_stopped_reservation_retains_approved_edits(tmp_path):
+    f = Pilot(tmp_path)
+    linked(f)
+    review(f, 1)
+    f.post("/api/reservations/1", dict(action="cancel"))
+    preview = upload_latest(f, WORD)
+    assert all(r["stopped"] for r in preview["rows"])
+    picked = mapping(preview)
+    picked["mapping"]["b5"] = None
+    upload_latest(f, WORD, picked)
+    assert word(f)["doc"]["overlay"] == {"b3/r2c1": "94%"}
 
 
 def test_refresh_invalidates_pending_and_discards_old_context(tmp_path):
@@ -175,3 +224,25 @@ def test_word_same_format_runs_proofing_and_bookmarks():
     result = Document(BytesIO(adapter.render(raw, idx, {"b0": "Changed"})))
     assert result.paragraphs[0].text == "Changed"
     assert "bookmarkStart" in result.paragraphs[0]._p.xml
+
+
+def test_proofing_only_flags_allow_replacement_but_real_style_changes_do_not():
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    frame = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(4)).text_frame
+    frame.text = "Bullet\nMixed"
+    for i, p in enumerate(frame.paragraphs):
+        more = p.add_run()
+        more.text = " text"
+        props = more._r.get_or_add_rPr()
+        props.set("err", "1")
+        props.set("dirty", "0")
+        if i:
+            props.set("b", "1")
+    raw = save(deck)
+    adapter = ADAPTERS["pptx"]
+    structure = adapter.inspect(raw)
+    ids = list(targets(structure))
+    assert len(ids) == 1
+    copy = Presentation(BytesIO(adapter.render(raw, structure, {ids[0]: "Done"})))
+    assert copy.slides[0].shapes[0].text == "Done\nMixed text"

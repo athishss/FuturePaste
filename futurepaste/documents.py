@@ -45,6 +45,15 @@ def lines(body):
         yield p, group, p.find(qn("a:endParaRPr"))
 
 
+def visible_style(props):
+    if props is None:
+        return b""
+    # PowerPoint can split a run solely to record spelling/proofing state.
+    attrs = tuple(sorted((k, v) for k, v in props.attrib.items() if k not in {"dirty", "err", "smtClean"}))
+    children = tuple(etree.tostring(ch, with_tail=False) for ch in props)
+    return (attrs, children) if attrs or children else b""
+
+
 def line_content(line, is_title=False):
     p, elements, _ = line
     text = "".join(t.text or "" for e in elements for t in e.iter(qn("a:t")))
@@ -56,7 +65,7 @@ def line_content(line, is_title=False):
         len(runs) == len(elements)
         and all(len(r.findall(qn("a:t"))) == 1 for r in runs)
         and not any(e.tag in forbidden for e in p.iter())
-        and len({etree.tostring(s, with_tail=False) if s is not None else None for s in styles}) <= 1
+        and len({visible_style(s) for s in styles}) <= 1
     )
     para = p.find(qn("a:pPr"))
     default = para.find(qn("a:defRPr")) if para is not None else None

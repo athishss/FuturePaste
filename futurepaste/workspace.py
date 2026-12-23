@@ -148,6 +148,11 @@ def routes(workspace):
             data = (Path(__file__).parents[1] / "samples" / source).read_bytes()
             return dict(id=engine.add_document(db, title + " · Example.pptx", data))
 
+    @bp.post("/api/documents/<int:did>/discover")
+    def discover(did):
+        with database(path) as db:
+            return engine.discover_preview(db, did, body())
+
     @bp.post("/api/documents/<int:did>/reserve")
     def reserve(did):
         with database(path, True) as db:
@@ -179,6 +184,8 @@ def routes(workspace):
             action = data.get("action")
             if action == "apply":
                 engine.apply(db, did, data, workspace.source)
+            elif action in ("preview-typed", "apply-typed"):
+                return engine.typed_review(db, did, data, workspace.source)
             elif action == "undo":
                 engine.undo(db, did, data)
             else:

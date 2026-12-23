@@ -1,12 +1,12 @@
 # FuturePaste
 
-Choose where information belongs before it exists. Save one request across PowerPoint slides and Word documents. When evidence arrives, check the proposed text or picture in context and approve it. The link stays active so a correction can reopen the same destinations.
+Choose one place in PowerPoint or Word and describe what belongs there. FuturePaste searches the imported working copies on this computer for related fields. When evidence arrives, review the proposed changes together. A later correction reopens the same places for approval.
 
 Start with the [pilot checklist and changes since the initial release](docs/pilot.md). Read the **[project handover](HANDOVER.md)** for the original product vision, the live AI design, the changes by milestone, the code map, verification evidence and remaining work. Also available in [Word](docs/FuturePaste-Handover.docx) and [PDF](docs/FuturePaste-Handover.pdf).
 
 ## Update a file you edited elsewhere
 
-In **Documents**, choose **Bring in latest version**. Select the revised Word or PowerPoint file, check each suggestion and map any unresolved destinations. Confirm only when every reservation has a distinct location. FuturePaste keeps the incoming content. It closes stale proposals, resets context sharing for the refreshed file and saves its previous working copy under **Review**. Undo stops at the refresh for affected changes, including linked batches.
+In **Documents**, choose **Bring in latest version**. Choose a file of the same type and review the mapping. If the new copy already contains the approved value, it stays untouched. If it contains the original content, the approved update carries forward. A different edit requires a choice between the incoming and approved values. Unmatched locations require review. Earlier working copies are downloadable in **Review**. Refresh closes pending proposals, clears context sharing for that file and starts a new undo history for affected batches.
 
 Try the [three-bullet slide](samples/bullets.pptx) to reserve a single line. The **Inbox** shows checked files that were skipped or did not match. **Review** distinguishes copied text from AI wording and conversions with numbered evidence.
 
@@ -14,12 +14,12 @@ Try the [three-bullet slide](samples/bullets.pptx) to reserve a single line. The
 
 Double-click **Start FuturePaste.cmd**. Keep the console open. Use the private address it prints if the browser does not open. The launcher listens on `127.0.0.1` at port 5118 and generates a new session key each time. Keep the link private. Press Ctrl+C in the console to stop monitoring.
 
-1. Drop an ordinary .pptx or .docx on **Documents**. The examples are **Linked results**, **Word report** and **Picture frame**. They use synthetic data.
-2. Click a text box or table cell. Try **Pending** on slide 1. Request “When final test results are available, give Model B’s test accuracy. Reject validation results. Compare with Model A in the sentence.” Enter “Percentage only” for the output format.
-3. Select **Awaiting score** on slide 2 and the conclusion on slide 3. Enter “Percentage only” for the cell too. FuturePaste requests one value for identical formats with identical shared context. For the conclusion, request “One sentence comparing the two models’ test accuracy. Include both percentages.” Leave the current text private unless it is needed for interpretation.
-4. Select **Link another file** and open **Word report**. Click the Model B result cell and the conclusion paragraph. Give them the same formats as the corresponding slide elements. The [linked example](docs/linked-documents.md) shows the five destinations.
-5. Choose **Create reservation**. Reopen a saved request with **Edit & link** to change the instruction or select more destinations. Reconfirm any context sharing. This closes outstanding proposals for the previous request and rechecks eligible sources. Earlier approvals stay in history.
-6. **Inbox** shows the monitored locations. You can add another local folder by absolute path. Each new folder starts with cloud access off.
+1. Open the working copies to check. For the synthetic example, import the [Word report](samples/report.docx) and then the [PowerPoint deck](samples/evaluation.pptx).
+2. Select **Pending** on slide 1 and type “Show Model B’s final test accuracy.” **Find related places in my files** checks imported copies locally. With only these two samples, the request covers five locations. Expand **Review links** to inspect reasons or exclude a place.
+3. Choose **Create reservation**. There is no need to enter formats or share destination text. To link a custom set instead, select multiple destinations manually. **Edit & link** replaces a reservation, closes its open suggestions and lets you reconfirm context sharing.
+4. Check **Inbox** for monitored folders and **Review** for proposed changes. A single approval or undo covers the linked copies together. To supply your own wording for a proposal with cited evidence, choose **Type my own**. Read the quote, enter the answer, preview it and approve it individually. History labels this **Typed by you**.
+
+Discovery checks field labels, table headings, slide captions and identical supported pictures with the same crop. A number by itself never links two places. For a narrow class of two-row results tables it can also fill an explicit comparison placeholder if the quotes support both percentages. It cannot infer all narrative dependencies or recalculate arbitrary formulas. See [the pilot notes](docs/pilot.md) for the boundaries and outstanding work.
 
 With AI disabled, import, selection, saved reservations, local monitoring, history and downloads still work. AI interpretation, semantic matching and generation require a configured provider and explicit permission. There is no simulated response mode in the application.
 
@@ -87,6 +87,7 @@ npm install --no-save --no-package-lock playwright
 $env:PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
 node tests/workspace.cjs
 node tests/workspace.cjs --linked
+node tests/workspace.cjs --discover
 node tests/browser.cjs
 ```
 

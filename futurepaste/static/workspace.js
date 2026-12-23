@@ -1,5 +1,9 @@
 import { $, main, dialog, esc, date, icon, api, download, notify, modal, failure, notice } from './common.js'
 
+import { discovery } from './related.js'
+import { editAnswer } from './typed.js'
+import { reviewLatest } from './refresh.js'
+const related = discovery()
 let data,
   page = 'Documents',
   current = 0,
@@ -97,11 +101,12 @@ function pictureTag(digest, original = '') {
 }
 function difference(key, v, proof) {
   const t = find(key)
-  const title = `<small>${t.slide ? 'Slide ' + t.slide + ' · ' : ''}${esc(t.name)}</small>`
+  const reason = owner(key)?.targets.find((item) => item.anchor === key)?.reason
+  const title = `<small>${t.slide ? 'Slide ' + t.slide + ' · ' : ''}${esc(t.name)}</small>${reason ? '<small class="auto-label">Found locally · ' + esc(reason) + '</small>' : ''}`
   if (t.kind === 'Picture')
     return `<div class="difference">${title}<div class="picture-diff">${pictureTag(docOf(key).overlay[key]?.picture, t.picture)}${icon('chevron')}${pictureTag(v.picture)}</div></div>`
   const label = proof
-    ? proof.label + ' · Evidence ' + proof.quotes.map((i) => i + 1).join(', ')
+    ? proof.label + (proof.quotes.length ? ' · Evidence ' + proof.quotes.map((i) => i + 1).join(', ') : '')
     : 'Review evidence'
   return `<div class="difference">${title}<div><del>${esc(value(t) || 'Empty')}</del>${icon('chevron')}<strong>${esc(v)}</strong></div><small>${esc(label)}</small></div>`
 }
@@ -119,6 +124,7 @@ const status = () =>
             ? 'Matching…'
             : 'Cloud AI on'
 const reset = () => {
+  related.reset()
   selected = []
   draft = ''
   formats = {}
@@ -177,7 +183,7 @@ function welcome() {
   main.innerHTML =
     heading('Your documents', btn('upload', 'Open file', 'upload', 'primary')) +
     `<div class="welcome"><div class="drop" id="drop"><div class="bigicon">${icon('slide', 34)}</div>
-    <h2>Open a PowerPoint or Word file</h2><p>Drop a file here. Select where future information belongs, then link it to another document.</p>
+    <h2>Open a PowerPoint or Word file</h2><p>Drop a file here. Choose one place and describe what belongs there. FuturePaste looks for related places across your imported files.</p>
     ${btn('upload', 'Choose a .pptx or .docx file', 'plus', 'primary')}<small>Up to 50 MB · Your original stays untouched</small></div>
     <section class="explore"><div class="example-graphic"><div class="demo-frame"><small>RESEARCH &nbsp; / &nbsp; MODEL EVALUATION</small>
     <b>Final test results</b><div><span>MODEL A<strong>91%</strong></span><span>MODEL B<strong>Pending</strong></span></div>
@@ -300,10 +306,12 @@ function editor() {
 function panel() {
   const list = data.reservations.filter((r) => r.active)
   const disabled = !data.privacy.cloud || !data.configured
-  const empty = `<div class="empty-dest">${icon('plus', 25)}<b>Select a destination</b><p>Select a paragraph, picture, text box or cell. Add more destinations across slides and files.</p></div>`
+  const empty = `<div class="empty-dest">${icon('plus', 25)}<b>Select a destination</b><p>Pick a paragraph, picture, text box or cell. Describe the update once. We’ll look for related places across your imported files.</p></div>`
   const hasPictures = selected.some((k) => find(k).kind === 'Picture')
+  const auto = selected.length === 1 && !linkTo
   const edit = `<form id="reserve"><label>What should appear here?
     <textarea required maxlength="1200" rows="4" id="prompt" placeholder="${hasPictures ? 'When the approved Atlas chart arrives, place it here.' : 'When the final test results arrive, show Model B’s accuracy as a percentage.'}">${esc(draft)}</textarea></label>
+    ${auto ? related.markup() : ''}
     <div class="row"><b>Destinations · ${selected.length}</b>${btn('clear', 'Clear', '', 'text secondary')}</div>
     ${selected
       .map((k) => {
@@ -313,13 +321,14 @@ function panel() {
          <b>${esc(t.name)}</b><small>Fit the full image inside this frame. Pixels stay on this computer.</small></div>`
         return `<div class="destination"><div class="row"><small>${esc(fileName(t.doc))} · ${esc(locationText(t))}</small>${btn('select', '', 'close', 'mini', k, 'aria-label="Remove destination"')}</div>
       <b>${esc(value(t) || t.name)}</b>
+      <details class="options" ${formats[k] || sharing[k] ? 'open' : ''}><summary>Format &amp; context</summary>
       <input aria-label="Output format" data-format="${k}" maxlength="240" placeholder="Optional format or transformation" value="${esc(formats[k] || '')}">
-      <label class="tick"><input type="checkbox" data-share="${k}" ${sharing[k] ? 'checked' : ''}>Include current text as AI context</label>
+      <label class="tick"><input type="checkbox" data-share="${k}" ${sharing[k] ? 'checked' : ''}>Include current text as AI context</label></details>
       </div>`
       })
       .join('')}
     ${hasPictures ? `<div class="info">Matching uses a PNG or JPEG description or locally recognised text. Check the picture before approval. ${data.folders.some((f) => f.image_cloud) ? '' : 'Allow image text in Inbox to start matching.'}</div>` : ''}
-    <p class="note">Keep selecting elements across slides and files. Only checked destination text can be shared, up to 300 characters each.</p>
+    <p class="note">Review changes before they apply. Only text you explicitly include can be shared as context.</p>
     <div class="save-request">${btn('switch', 'Link another file', 'link', 'text secondary full')}
     <button class="primary full" type="submit">${icon('check')}${linkTo ? 'Update reservation' : 'Create reservation'}</button></div></form>`
   $('#requests').innerHTML = `<h2>${icon('link', 19)} Request here</h2>${selected.length ? edit : empty}
@@ -343,7 +352,14 @@ function panel() {
         .join('') || '<p class="note">Your future requests will appear here.</p>'
     }`
   if (!selected.length) return
-  $('#prompt').oninput = (e) => (draft = e.target.value)
+  const suggest = () => {
+    if (auto) related.update($('.discovery'), find(selected[0]), draft, draftVersions[find(selected[0]).doc])
+  }
+  suggest()
+  $('#prompt').oninput = (e) => {
+    draft = e.target.value
+    suggest()
+  }
   document
     .querySelectorAll('[data-format]')
     .forEach((el) => (el.oninput = () => (formats[el.dataset.format] = el.value)))
@@ -356,7 +372,8 @@ function panel() {
       const primary = find(selected[0]).doc
       const result = await api('/api/documents/' + primary + '/reserve', {
         version: draftVersions[primary],
-        versions: draftVersions,
+        versions: { ...versions(), ...draftVersions },
+        ...(auto ? related.payload() : {}),
         instruction: draft,
         replaces: linkTo,
         editingFrom,
@@ -367,9 +384,9 @@ function panel() {
           share: !!sharing[anchor],
         })),
       })
-      const count = selected.length
       reset()
       await choose(primary)
+      const count = instruction(result.id)?.targets.length || 1
       notify('Reservation saved · ' + count + ' destinations')
     })
   }
@@ -380,7 +397,7 @@ function reservation(id) {
     'Reservation',
     `<p>${esc(r.instruction)}</p>
     ${r.plan ? `<h3>AI interpretation</h3><p>${esc(r.plan.subject)}</p><ul>${r.plan.requirements.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}
-    <h3>Linked destinations</h3>${r.targets.map((t) => btn('locate', esc(`${fileName(find(t.anchor).doc)} · ${locationText(find(t.anchor))} · ${value(find(t.anchor)) || find(t.anchor).name}`), 'chevron', 'batch', t.anchor) + `<small>${esc(t.format || 'Use the main instruction')} · ${t.kind === 'picture' ? 'Local picture' : t.context !== undefined ? 'Context authorised' : 'Context private'}</small>`).join('')}
+    <h3>Linked destinations</h3>${r.targets.map((t) => btn('locate', esc(`${fileName(find(t.anchor).doc)} · ${locationText(find(t.anchor))} · ${value(find(t.anchor)) || find(t.anchor).name}`), 'chevron', 'batch', t.anchor) + `<small>${t.reason ? 'Found locally · ' + esc(t.reason) + ' · ' : ''}${esc(t.format || 'Use the main instruction')} · ${t.kind === 'picture' ? 'Local picture' : t.context !== undefined ? 'Context authorised' : 'Context private'}</small>`).join('')}
     ${r.error ? `<p>${esc(r.error)}</p>${btn('retry', 'Retry interpretation', '', '', id)}` : ''}
     <p>Updating or stopping a reservation keeps approved edits and closes pending suggestions. An update checks eligible sources again.</p>
     <div class="footer">${btn('cancel', 'Stop', '', '', id)}${btn('extend', 'Edit & link', 'plus', '', id)}${btn('page', 'Review', 'check', 'primary', 'Review')}</div>`,
@@ -554,7 +571,7 @@ function review() {
        ${groupDetails(m)}
        ${!m.enabled ? '<p>Resume folder monitoring before applying changes.</p>' : ''}
        ${!actionable && m.state !== 'error' ? '<p>Save a clearer or complete revision in the folder to continue.</p>' : ''}
-       <div class="footer">${btn('decline', 'Dismiss', '', '', m.id)}${m.state === 'error' ? btn('retry', 'Retry', '', '', m.reservation) : ''}
+       <div class="footer">${btn('decline', 'Dismiss', '', '', m.id)}${m.enabled && m.editableGroups?.length ? btn('typeAnswer', 'Type my own', 'edit', '', m.id) : ''}${m.state === 'error' ? btn('retry', 'Retry', '', '', m.reservation) : ''}
        ${actionable ? btn('preview', 'Preview', 'slide', '', m.id) + btn(m.state === 'conflict' ? 'resolve' : 'apply', m.state === 'conflict' ? 'Choose this source' : changeGroups(m).length > 1 ? (changeGroups(m).length === 2 ? 'Approve both files' : 'Approve all ' + changeGroups(m).length + ' files') : 'Approve & apply', 'check', 'primary', m.id) : ''}</div>
      </div>`
      })
@@ -571,7 +588,7 @@ function review() {
    .map(
      (
        m,
-     ) => `<details class="log"><summary>${icon('down')}${esc(m.name)} · ${esc(m.state)} · ${date(m.seen)}</summary>
+     ) => `<details class="log"><summary>${icon('down')}${esc(m.name)} · ${m.evidence_type === 'typed' ? 'Typed by you · ' : ''}${esc(m.state)} · ${date(m.seen)}</summary>
  <p>${esc(instruction(m.reservation).instruction)}</p><small>${esc(m.digest)}</small>
  ${m.quotes.map((q) => `<blockquote>${esc(q)}</blockquote>`).join('')}${Object.entries(m.changes)
    .map(
@@ -687,6 +704,7 @@ async function handle(action, v) {
     if (action === 'locate') document.querySelector(`.slot[data-val="${v}"]`)?.focus()
   }
   if (action === 'select') {
+    related.reset()
     const reserved = owner(v)
     if (reserved && reserved.id !== linkTo) return reservation(reserved.id)
     if (selected.includes(v)) {
@@ -776,6 +794,19 @@ async function handle(action, v) {
     <div class="footer">${btn('close', 'Cancel')}${btn('authorise', folder(id).cloud ? 'Save permissions' : 'Allow this folder', 'check', 'primary', id)}</div>`,
     )
   }
+  if (action === 'typeAnswer') {
+    const match = data.matches.find((m) => m.id === id)
+    editAnswer({
+      match,
+      reservation: instruction(match.reservation),
+      did: active,
+      versions: versions(),
+      location: (k) => fileName(find(k).doc) + ' · ' + locationText(find(k)),
+      groupDetails,
+      run,
+      refresh,
+    })
+  }
   if (action === 'preview') previewChange(data.matches.find((m) => m.id === id))
   if (action === 'decline') await decide(action, [id])
   if (action === 'all') await decide('apply', v.split(',').map(Number))
@@ -797,74 +828,11 @@ async function handle(action, v) {
   }
   if (action === 'undoLinked') await decide('undo')
 }
-async function bringLatest(file) {
-  const id = active
-  const endpoint = '/api/documents/' + id + '/refresh'
-  const form = new FormData()
-  form.set('file', file)
-  const preview = await api(endpoint, form)
-  const options = new Map(preview.options.map((o) => [o.key, o]))
-  modal(
-    'Review the latest version',
-    `<form id="refresh-form">
-    <p>Replace <b>${esc(data.doc.name)} · v${preview.version}</b> with <b>${esc(file.name)}</b>. The incoming file keeps its own text and pictures.</p>
-    <div class="info">Check every suggested match. Old proposals close, shared destination context resets for this file, and earlier linked changes can no longer be undone. Download the previous working copy in Review.</div>
-    ${
-      preview.rows
-        .map(
-          (r, i) => `<section class="mapping"><b>${esc(r.instruction)}</b>
-    <small>Previous · ${esc(r.label)}</small>
-    ${r.picture ? pictureTag(r.digest, r.preview) : ''}
-    <label>${r.suggested ? 'Suggested match · verify' : 'Choose a destination'}<select required data-map="${i}">
-    <option value="">Choose a location</option>${preview.options
-      .filter((o) => o.picture === r.picture)
-      .map(
-        (o) =>
-          `<option value="${esc(o.key)}" ${o.key === r.suggested ? 'selected' : ''}>${esc(o.label.slice(0, 180))}</option>`,
-      )
-      .join('')}</select></label>
-    <div class="incoming"></div></section>`,
-        )
-        .join('') || '<p>No active reservations to transfer.</p>'
-    }
-    <p id="map-note" role="status"></p>
-    <div class="footer">${btn('close', 'Cancel')}<button class="primary" type="submit">Confirm latest version</button></div></form>`,
-    true,
-  )
-  const fields = [...dialog.querySelectorAll('[data-map]')]
-  const checkMap = () => {
-    const values = fields.map((s) => s.value)
-    for (const field of fields) {
-      const o = options.get(field.value)
-      field.closest('.mapping').querySelector('.incoming').innerHTML = o
-        ? esc(o.label) + (o.picture ? pictureTag(null, o.preview) : '')
-        : ''
-    }
-    const message = values.includes('')
-      ? 'Choose a destination for each unresolved item.'
-      : new Set(values).size !== values.length
-        ? 'Choose a different destination for each item.'
-        : ''
-    $('#map-note').textContent = message
-    $('#refresh-form button[type=submit]').disabled = !!message
-  }
-  checkMap()
-  $('#refresh-form').onchange = checkMap
-  $('#refresh-form').onsubmit = (e) => {
-    e.preventDefault()
-    run(async () => {
-      const mapping = Object.fromEntries(fields.map((field, i) => [preview.rows[i].key, field.value]))
-      form.set('decision', JSON.stringify({ review: preview.review, mapping }))
-      await api(endpoint, form)
-      await choose(id)
-      notify('Latest version saved. The previous copy is in Review.')
-    })
-  }
-}
 $('#latest').onchange = (e) => {
   const file = e.target.files[0]
   e.target.value = ''
-  if (file) run(() => bringLatest(file))
+  if (file)
+    run(() => reviewLatest(file, { id: active, documentName: data.doc.name, btn, pictureTag, run, choose }))
 }
 $('#pptx').onchange = (e) => {
   const file = e.target.files[0]

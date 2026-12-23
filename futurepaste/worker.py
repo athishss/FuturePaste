@@ -5,6 +5,7 @@ import threading
 
 from . import intelligence as ai
 from .core import database, now
+from .dependencies import COMPARISON
 from .engine import policy, reservation_values
 from .provider import ProviderError
 
@@ -31,6 +32,18 @@ def classify(db, r, s, result):
     state = kind
     if changes:
         current = reservation_values(db, r)
+        if any(not COMPARISON.fullmatch(current[key].strip()) for key in current.keys() - changes.keys()):
+            record(
+                db,
+                r["id"],
+                s["id"],
+                "uncertain",
+                "An existing comparison would be left behind. Check both values or type the complete update.",
+                {},
+                quotes,
+                kind,
+            )
+            return
         pending = db.execute(
             """SELECT * FROM matches WHERE reservation=? AND state IN ('ready','conflict')""", (r["id"],)
         ).fetchall()

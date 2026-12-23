@@ -3,10 +3,11 @@
 import json
 from pathlib import Path
 
+from . import dependencies
 from .core import Problem, check, database, now
 from .documents import ADAPTERS, targets
 from .evidence import check_value
-from .intelligence import output_slots
+from .intelligence import COMMAND, SENSITIVE, output_slots
 from .sources import authorize, fingerprint
 
 SCHEMA = """
@@ -38,6 +39,11 @@ CREATE TABLE IF NOT EXISTS changesets (
 CREATE TABLE IF NOT EXISTS backups (
     id INTEGER PRIMARY KEY, doc INTEGER, version INTEGER, name TEXT, content BLOB, created INTEGER,
     UNIQUE(doc,version));
+CREATE TABLE IF NOT EXISTS refresh_origins (
+    doc INTEGER, anchor TEXT, original TEXT, approved TEXT, PRIMARY KEY(doc,anchor));
+CREATE TABLE IF NOT EXISTS manual_edits (
+    proposal INTEGER PRIMARY KEY, previous_state TEXT, previous_changes TEXT, previous_reason TEXT,
+    previous_type TEXT, created INTEGER);
 CREATE TABLE IF NOT EXISTS ai_log (
     id INTEGER PRIMARY KEY, provider TEXT, model TEXT, reservation INTEGER, source INTEGER, sent INTEGER,
     operation TEXT, payload TEXT, outcome TEXT);
@@ -73,7 +79,8 @@ def initialise(path, provider):
         previous_index = not any(c["name"] == "sealed" for c in db.execute("PRAGMA table_info(changesets)"))
         if previous_index:
             db.execute("ALTER TABLE changesets ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0")
-        if previous_index or previous_images:
+        revision = db.execute("PRAGMA user_version").fetchone()[0]
+        if previous_index or previous_images or revision < 1:
             # Re-index existing files once. Preserve every previously addressable destination.
             for row in db.execute("SELECT id,adapter,structure,original FROM documents"):
                 old = targets(json.loads(row["structure"]))
@@ -91,6 +98,7 @@ def initialise(path, provider):
                     db.execute(
                         "UPDATE documents SET structure=? WHERE id=?", (json.dumps(index), row["id"])
                     )
+            db.execute("PRAGMA user_version=1")
         db.execute(
             "INSERT OR IGNORE INTO privacy(id,provider,model) VALUES(1,?,?)",
             (provider.name, provider.model),
@@ -220,6 +228,53 @@ def check_version(body, doc, active):
     )
 
 
+def occupied_targets(db):
+    return {
+        destination(t, row["doc"])
+        for row in db.execute("SELECT doc,targets FROM reservations WHERE active")
+        for t in json.loads(row["targets"])
+    }
+
+
+def find_related(db, docs, did, seed, instruction, occupied):
+    check(
+        isinstance(seed, str) and seed in targets(docs[did]["structure"]),
+        "Unknown or read-only destination.",
+    )
+    check(
+        isinstance(instruction, str) and 0 < len(instruction.strip()) <= 1200,
+        "Describe the future information.",
+    )
+    for row in db.execute("SELECT id FROM documents WHERE id!=? ORDER BY id", (did,)):
+        docs[row["id"]] = document(db, row["id"])
+    return dependencies.discover(docs, did, seed, instruction, occupied)
+
+
+def discover_preview(db, did, body):
+    docs = {did: document(db, did)}
+    check_version(body, docs[did], did)
+    related = find_related(db, docs, did, body.get("anchor"), body.get("instruction"), occupied_targets(db))
+    items = {}
+    links = []
+    for (d, k), meta in related.items():
+        if "reason" not in meta:
+            continue
+        if d not in items:
+            items[d] = targets(docs[d]["structure"])
+        item = items[d][k]
+        links.append(
+            dict(
+                id=f"{d}:{k}",
+                doc=d,
+                name=docs[d]["name"],
+                location=item["name"],
+                slide=item.get("slide"),
+                reason=meta["reason"],
+            )
+        )
+    return dict(links=links)
+
+
 def reserve(db, did, body):
     instruction = body.get("instruction")
     check(
@@ -238,6 +293,7 @@ def reserve(db, did, body):
     docs = {d: document(db, d) for d in members}
     for doc in docs.values():
         check_version(body, doc, did)
+    templates = {}
     if body.get("replaces") is not None:
         rid = body["replaces"]
         check(
@@ -250,17 +306,43 @@ def reserve(db, did, body):
             "This reservation changed. Reload first.",
             409,
         )
+        old = db.execute("SELECT doc,targets FROM reservations WHERE id=?", (rid,)).fetchone()
+        previous = json.loads(old["targets"])
+        same_seed = destination(previous[0], old["doc"]) == (
+            requested[0].get("doc", did),
+            requested[0].get("anchor"),
+        )
+        for t in previous:
+            if "frame" in t or t.get("reason"):
+                templates[destination(t, old["doc"])] = {
+                    k: t[k]
+                    for k in ("frame", "comparison", "reason")
+                    if k in t and (k != "comparison" or same_seed)
+                }
         cancel(db, rid)
-    occupied = set()
+    occupied = occupied_targets(db)
+    if body.get("discover") is True and len(requested) == 1:
+        first = requested[0]
+        seed = first.get("anchor")
+        templates = find_related(db, docs, did, seed, instruction, occupied)
+        excluded = body.get("exclude", [])
+        check(
+            isinstance(excluded, list) and all(isinstance(k, str) for k in excluded), "Invalid exclusions."
+        )
+        for d, k in list(templates):
+            if (d, k) != (did, seed) and f"{d}:{k}" in excluded:
+                del templates[d, k]
+        requested = requested + [
+            dict(doc=d, anchor=k, format=first.get("format", ""))
+            for d, k in templates
+            if (d, k) != (did, seed)
+        ]
+        members = {t.get("doc", did) for t in requested}
+        for d in members - {did}:
+            check_version(body, docs[d], did)
     elements = {}
-    for d, doc in docs.items():
-        elements[d] = targets(doc["structure"])
-        for row in db.execute(
-            """SELECT r.doc,r.targets FROM reservations r JOIN reservation_docs x ON x.reservation=r.id
-                                  WHERE x.doc=? AND r.active""",
-            (d,),
-        ):
-            occupied.update(destination(t, row["doc"]) for t in json.loads(row["targets"]))
+    for d in members:
+        elements[d] = targets(docs[d]["structure"])
     saved = []
     for item in requested:
         d = item.get("doc", did)
@@ -270,6 +352,11 @@ def reserve(db, did, body):
         check((d, key) not in occupied, "A selected destination already has a reservation.", 409)
         check(isinstance(fmt, str) and len(fmt) <= 240, "Keep format instructions under 240 characters.")
         slot = {"anchor": key, "format": fmt.strip()}
+        slot.update(templates.get((d, key), {}))
+        if "comparison" in slot and not saved:
+            slot.pop("comparison")
+        if slot.get("reason") and body.get("discover") is True:
+            slot["reuse"] = True
         if len(members) > 1:
             slot.update(doc=d, local=key, anchor=f"{d}:{key}")
         if elements[d][key]["kind"] == "Picture":
@@ -303,23 +390,56 @@ def cancel(db, rid):
 
 
 def evidence_labels(selected, changes, quotes, request):
-    """Verify each distinct text output once and expand its citations to all destinations."""
+    """Reconstruct local edits and verify the source before display and approval."""
     labels = {}
     checked = {}
+    main = None
     for t in selected:
         key = t["anchor"]
         if t.get("kind") == "picture":
+            if key not in changes:
+                return None
             continue
-        value = changes.get(key)
-        if not isinstance(value, str):
+        text = changes.get(key)
+        if t.get("reuse") or "comparison" in t:
+            value = main
+        elif isinstance(text, str):
+            value = dependencies.raw_value(t, text)
+        else:
+            return None
+        if not value:
+            return None
+        if main is None:
+            main = value
+        output, peer = dependencies.compose(t, value, quotes, request)
+        if output is None and "comparison" in t and key not in changes:
+            continue
+        if text != output or output is None:
             return None
         lookup = (value, t["format"])
         if lookup not in checked:
             checked[lookup] = check_value(value, quotes, request, t["format"])
         if not checked[lookup]:
             return None
-        labels[key] = checked[lookup]
+        proof = checked[lookup]
+        if peer or "frame" in t:
+            proof = dict(
+                label="Assembled locally",
+                quotes=sorted(set(proof["quotes"] + (peer["quotes"] if peer else []))),
+            )
+        labels[key] = proof
     return labels
+
+
+def manual_groups(selected):
+    """One entry for identical outputs. Local comparison sentences can be typed separately."""
+    groups = {}
+    for t, slot in zip(selected, output_slots(selected)):
+        if t.get("kind") == "picture":
+            return []
+        group = slot, tuple(t.get("comparison", []))
+        groups.setdefault(group, []).append(t["anchor"])
+    return list(groups.values())
 
 
 def proposals(db, did):
@@ -334,22 +454,98 @@ def proposals(db, did):
     for row in rows:
         r = dict(row)
         request = r.pop("instruction")
-        selected = r.pop("targets")
+        selected = json.loads(r.pop("targets"))
         r["changes"] = json.loads(r["changes"])
         r["quotes"] = json.loads(r["quotes"])
         r["labels"] = {}
         if r["state"] in ("ready", "conflict") and r["changes"]:
-            support = evidence_labels(json.loads(selected), r["changes"], r["quotes"], request)
+            support = evidence_labels(selected, r["changes"], r["quotes"], request)
             if support is None:
                 # Older builds could accept proposals that no longer pass the current checks.
                 r.update(state="uncertain", changes={}, reason="This value needs clearer evidence.")
             else:
                 r["labels"] = support
+        if r["quotes"] and r["state"] in ("ready", "uncertain", "draft", "partial", "conflict"):
+            r["editableGroups"] = manual_groups(selected)
         results.append(r)
     return results
 
 
-def apply(db, did, body, adapter):
+def typed_review(db, did, body, adapter):
+    """One source, two separate actions. Preview never mutates the original proposal."""
+    mid = body.get("id")
+    check(type(mid) is int and not body.get("ids"), "Review a single proposal.")
+    row = db.execute(
+        """SELECT m.*,r.targets,r.doc,r.active AS watching,s.name,s.digest,s.active,f.enabled,f.path
+        FROM matches m JOIN reservations r ON m.reservation=r.id JOIN reservation_docs x ON x.reservation=r.id
+        JOIN sources s ON s.id=m.source JOIN folders f ON s.folder=f.id WHERE m.id=? AND x.doc=?""",
+        (mid, did),
+    ).fetchone()
+    check(
+        row
+        and row["watching"]
+        and row["active"]
+        and row["enabled"]
+        and row["state"] in ("ready", "uncertain", "draft", "partial", "conflict")
+        and json.loads(row["quotes"])
+        and adapter.current(row),
+        "Check the latest source and proposal before typing.",
+        409,
+    )
+    selected = json.loads(row["targets"])
+    groups = manual_groups(selected)
+    values = body.get("values")
+    check(
+        groups and isinstance(values, list) and len(values) == len(groups),
+        "Enter a value for each text output.",
+    )
+    entries = {}
+    for keys, value in zip(groups, values):
+        check(
+            isinstance(value, str)
+            and value.strip()
+            and value.isprintable()
+            and len(value) <= 400
+            and not COMMAND.search(value)
+            and not SENSITIVE.search(value),
+            "Use 1–400 printable characters without commands, paths or credentials.",
+        )
+        entries.update({k: value.strip() for k in keys})
+    changes = {}
+    versions = {}
+    for t in selected:
+        d, _ = destination(t, row["doc"])
+        if d not in versions:
+            doc = document(db, d, include_structure=False)
+            check_version(body, doc, did)
+            versions[d] = doc["version"]
+        prefix, suffix = t.get("frame", ["", ""])
+        changes[t["anchor"]] = prefix + entries[t["anchor"]] + suffix
+    stamp = fingerprint(
+        json.dumps(
+            [mid, row["state"], row["digest"], row["quotes"], changes, versions], sort_keys=True
+        ).encode()
+    )
+    if body["action"] == "preview-typed":
+        return dict(changes=changes, review=stamp)
+    check(
+        body.get("review") == stamp and body.get("readQuote") is True,
+        "Read the quote and preview these exact changes first.",
+        409,
+    )
+    db.execute(
+        "INSERT INTO manual_edits VALUES(?,?,?,?,?,?)",
+        (mid, row["state"], row["changes"], row["reason"], row["evidence_type"], now()),
+    )
+    db.execute(
+        """UPDATE matches SET changes=?,evidence_type='typed',reason='Typed by you',state='ready' WHERE id=?""",
+        (json.dumps(changes), mid),
+    )
+    apply(db, did, dict(body, ids=[mid]), adapter, typed=mid)
+    return dict(saved=True)
+
+
+def apply(db, did, body, adapter, *, typed=None):
     ids = body.get("ids")
     check(
         isinstance(ids, list) and ids and all(type(i) is int for i in ids) and len(set(ids)) == len(ids),
@@ -384,10 +580,20 @@ def apply(db, did, body, adapter):
         edits = json.loads(row["changes"])
         selected = json.loads(row["targets"])
         check(
-            edits and set(edits) == {t["anchor"] for t in selected}, "A complete proposal is required.", 409
+            edits and set(edits) <= {t["anchor"] for t in selected}, "A complete proposal is required.", 409
         )
         check(
-            evidence_labels(selected, edits, json.loads(row["quotes"]), row["instruction"]) is not None,
+            (
+                typed == mid
+                and len(ids) == 1
+                and row["evidence_type"] == "typed"
+                and len(edits) == len(selected)
+            )
+            or (
+                row["evidence_type"] != "typed"
+                and evidence_labels(selected, edits, json.loads(row["quotes"]), row["instruction"])
+                is not None
+            ),
             "This value needs clearer evidence. Review the source again.",
             409,
         )
@@ -404,6 +610,14 @@ def apply(db, did, body, adapter):
                 409,
             )
             used.add((d, key))
+            if t["anchor"] not in edits:
+                current = docs[d]["overlay"].get(key, original[d][key]["text"])
+                check(
+                    isinstance(current, str) and dependencies.COMPARISON.fullmatch(current.strip()),
+                    "An existing comparison needs review.",
+                    409,
+                )
+                continue
             value = edits[t["anchor"]]
             element = original[d][key]
             if element["kind"] == "Picture":
@@ -415,7 +629,12 @@ def apply(db, did, body, adapter):
                 )
             else:
                 check(isinstance(value, str) and value.isprintable(), "Invalid text change.", 409)
-            if value == element["text"]:
+            if (
+                value == element["text"]
+                and not db.execute(
+                    "SELECT 1 FROM refresh_origins WHERE doc=? AND anchor=?", (d, key)
+                ).fetchone()
+            ):
                 docs[d]["overlay"].pop(key, None)
             else:
                 docs[d]["overlay"][key] = value

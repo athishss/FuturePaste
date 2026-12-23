@@ -539,6 +539,10 @@ textarea:focus {
 .log {
   overflow-wrap: anywhere;
 }
+blockquote small {
+  display: block;
+  margin-bottom: 4px;
+}
 blockquote {
   border-left: 3px solid #7cba96;
   margin: 13px 0;
@@ -877,6 +881,51 @@ button.word-part:focus-visible,
 }
 .destination small {
   overflow-wrap: anywhere;
+}
+.discovery {
+  padding: 12px;
+  margin: 12px 0;
+  background: #eef6ef;
+  border: 1px solid #d3e7d6;
+  border-radius: 10px;
+}
+.discovery > label {
+  margin: 0;
+  font-weight: 600;
+}
+#related,
+.options summary,
+.auto-label {
+  margin-top: 8px;
+  color: #305d50;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.discovery summary,
+.options summary {
+  cursor: pointer;
+}
+.discovery .tick span,
+#typed-form small {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.discovery small,
+#typed-form small,
+.auto-label {
+  display: block;
+}
+#typed-form label {
+  margin: 15px 0;
+}
+#typed-form small {
+  margin-top: 6px;
+  font-weight: 400;
+}
+.discovery details label {
+  border-top: 1px solid #cfe1d3;
+  padding-top: 8px;
+  margin: 8px 0 0;
 }
 .mapping {
   padding: 16px 0;
