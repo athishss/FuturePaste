@@ -1,12 +1,13 @@
 """Authenticated document and inbox routes. Never expose source bytes or keys to the browser."""
 
+import json
 from io import BytesIO
 from pathlib import Path
 from threading import Thread
 
 from flask import Blueprint, render_template, request, send_file
 
-from . import engine
+from . import engine, refresh
 from .core import check, database
 from .sources import LocalFolders
 from .worker import Processor
@@ -106,6 +107,33 @@ def routes(workspace):
         check(file and file.filename, "Choose a Word document or PowerPoint presentation.")
         with database(path, True) as db:
             return dict(id=engine.add_document(db, file.filename, file.read()))
+
+    @bp.post("/api/documents/<int:did>/refresh")
+    def replace_document(did):
+        file = request.files.get("file")
+        check(file and file.filename, "Choose the latest file.")
+        raw = file.read()
+        decision = None
+        if "decision" in request.form:
+            try:
+                decision = json.loads(request.form["decision"])
+            except ValueError:
+                check(False, "Invalid mapping.")
+            check(isinstance(decision, dict), "Invalid mapping.")
+        with database(path, decision is not None) as db:
+            return refresh.inspect(db, did, file.filename, raw, decision)
+
+    @bp.get("/api/documents/<int:did>/backups/<int:bid>")
+    def previous_copy(did, bid):
+        with database(path) as db:
+            row = db.execute("SELECT * FROM backups WHERE doc=? AND id=?", (did, bid)).fetchone()
+            check(row, "Unknown backup.", 404)
+        name = Path(row["name"])
+        return send_file(
+            BytesIO(row["content"]),
+            as_attachment=True,
+            download_name=f"{name.stem} - v{row['version']}{name.suffix}",
+        )
 
     @bp.post("/api/example")
     def example():

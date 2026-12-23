@@ -85,7 +85,7 @@ def permitted(db, epoch, r, s):
     if not p["cloud"] or p["epoch"] != epoch:
         return False
     active = db.execute("SELECT * FROM reservations WHERE id=? AND active", (r["id"],)).fetchone()
-    if not active or active["plan"] != r["plan"]:
+    if not active or active["plan"] != r["plan"] or active["generation"] != r["generation"]:
         return False
     if s:
         return bool(
@@ -147,7 +147,12 @@ class Processor:
                     else ""
                 )
                 if not snippet:
-                    result = ("ignored", {}, [], "")
+                    result = (
+                        "ignored",
+                        {},
+                        [],
+                        "Duplicate content" if duplicate else "Local filter found no matching passage",
+                    )
                 elif ai.COMMAND.search(s["text"]):
                     result = (
                         "uncertain",
@@ -182,7 +187,11 @@ class Processor:
                 response = self.provider.complete(system, serialized)
                 if s:
                     result = ai.validate_match(
-                        response, snippet, json.loads(r["targets"]), s["digest"] if s["method"] else None
+                        response,
+                        snippet,
+                        json.loads(r["targets"]),
+                        s["digest"] if s["method"] else None,
+                        request=r["instruction"],
                     )
                 else:
                     result = ai.validate_plan(response)

@@ -23,7 +23,8 @@ let stamp = ''
 const versions = () => Object.fromEntries(data.documents.map((d) => [d.id, d.version]))
 const fileName = (id) => data.documents.find((d) => d.id === id)?.name || 'Document ' + id
 const keyOf = (did, local) => did + ':' + local
-const locationText = (t) => (t.slide ? 'Slide ' + t.slide + ' · ' + t.kind : t.name)
+const locationText = (t) =>
+  t.slide ? 'Slide ' + t.slide + ' · ' + (t.line !== undefined ? t.name : t.kind) : t.name
 const fingerprint = (workspace) =>
   JSON.stringify(workspace, (name, value) => (name === 'structure' ? null : value))
 function indexWorkspace(payload) {
@@ -55,6 +56,9 @@ function indexWorkspace(payload) {
   }
   for (const m of payload.matches) {
     const primary = payload.reservations.find((r) => r.id === m.reservation).doc
+    m.labels = Object.fromEntries(
+      Object.entries(m.labels).map(([k, v]) => [k.includes(':') ? k : keyOf(primary, k), v]),
+    )
     m.changes = Object.fromEntries(
       Object.entries(m.changes).map(([k, v]) => [k.includes(':') ? k : keyOf(primary, k), v]),
     )
@@ -91,12 +95,15 @@ function pictureTag(digest, original = '') {
   const url = previews.get(digest)
   return `<img data-picture="${digest}" ${url ? 'src="' + esc(url) + '"' : ''} alt="Source picture">`
 }
-function difference(key, v) {
+function difference(key, v, proof) {
   const t = find(key)
   const title = `<small>${t.slide ? 'Slide ' + t.slide + ' · ' : ''}${esc(t.name)}</small>`
   if (t.kind === 'Picture')
     return `<div class="difference">${title}<div class="picture-diff">${pictureTag(docOf(key).overlay[key]?.picture, t.picture)}${icon('chevron')}${pictureTag(v.picture)}</div></div>`
-  return `<div class="difference">${title}<div><del>${esc(value(t) || 'Empty')}</del>${icon('chevron')}<strong>${esc(v)}</strong></div></div>`
+  const label = proof
+    ? proof.label + ' · Evidence ' + proof.quotes.map((i) => i + 1).join(', ')
+    : 'Review evidence'
+  return `<div class="difference">${title}<div><del>${esc(value(t) || 'Empty')}</del>${icon('chevron')}<strong>${esc(v)}</strong></div><small>${esc(label)}</small></div>`
 }
 const owner = (key) => data.reservations.find((r) => r.active && r.targets.some((t) => t.anchor === key))
 const status = () =>
@@ -189,7 +196,7 @@ function slideMap(s, thumbnail = false, overrides = {}, doc = data.doc) {
       const content =
         t.kind === 'Picture'
           ? pictureTag((overrides[t.anchor] ?? doc.overlay[t.anchor])?.picture, t.picture)
-          : esc(overrides[t.anchor] ?? value(t) ?? '')
+          : (t.bullet ? esc(t.bullet) + ' ' : '') + esc(overrides[t.anchor] ?? value(t) ?? '')
       const mark = Object.hasOwn(overrides, t.anchor)
         ? 'proposed'
         : selected.includes(t.anchor)
@@ -260,7 +267,7 @@ function wordEditor(doc) {
 function toolbar(doc) {
   return `<div class="intro">
     <button data-do="switch" class="text title">${icon('slide', 23)} ${esc(doc.name)} ${icon('down')}</button>
-    <div class="actions">${selected.length ? btn('switch', 'Link file', 'link') : btn('upload', 'Open file', 'upload')}${btn('download', 'Download copy', 'download', 'primary')}</div></div>`
+    <div class="actions">${selected.length ? btn('switch', 'Link file', 'link') : btn('upload', 'Open file', 'upload') + btn('latest', 'Bring in latest version', 'copy')}${btn('download', 'Download copy', 'download', 'primary')}</div></div>`
 }
 function editor() {
   const doc = data.doc
@@ -420,6 +427,9 @@ function inbox() {
  ${f.cloud ? btn('consent', f.image_cloud ? 'Image text allowed' : 'Allow image text', '', '', f.id) + btn('revoke', 'Revoke AI access', '', '', f.id) : btn('consent', 'Allow cloud AI', 'link', '', f.id, !f.enabled ? 'disabled' : '')}</div></div>`,
    )
    .join('')}</section>
+ <section class="panel block"><h2>Checked but not matched</h2>
+ <p>Latest 100 checks for active files and reservations. A local skip means no excerpt was sent for that check.</p>
+ ${data.skipped.map((s) => `<details class="log"><summary>${icon('down')}${esc(s.name)} · ${esc(s.reason || 'No semantic match')}</summary><p>${esc(s.instruction)}</p><small>${date(s.created)} · SHA-256 ${s.digest.slice(0, 12)}</small></details>`).join('') || '<p>No skipped matches.</p>'}</section>
  <section class="panel block"><h2>Source history</h2>
  ${
    data.sources
@@ -490,7 +500,7 @@ function groupDetails(m) {
   return changeGroups(m)
     .map(
       ([id, edits]) =>
-        `<h4 class="file-heading">${esc(fileName(id))} · v${fileCache.get(id).version}</h4>${edits.map(([k, v]) => difference(k, v)).join('')}`,
+        `<h4 class="file-heading">${esc(fileName(id))} · v${fileCache.get(id).version}</h4>${edits.map(([k, v]) => difference(k, v, m.labels[k])).join('')}`,
     )
     .join('')
 }
@@ -504,7 +514,8 @@ function review() {
   }
   const rows = data.matches.filter(pending)
   const groups = [...new Set(rows.map((m) => m.source))]
-  const canUndo = data.history.some((x) => !x.undone)
+  const last = data.history.find((x) => !x.undone)
+  const canUndo = last && !last.sealed
   const archived = data.matches.filter((m) => !pending(m))
   // A linked proposal is already visible here. Keep independent reviews in each other file discoverable.
   const visible = new Map()
@@ -539,7 +550,7 @@ function review() {
        <span class="badge ${m.state === 'ready' ? 'good' : 'warn'}">${esc(label)}</span>
        <h3>${esc(instruction(m.reservation).instruction)}</h3><p>${esc(m.reason)}</p>
        ${m.method ? `<p><b>${esc(m.method)}</b> · The model received text only. Check the image yourself before approval.</p>` : ''}
-       ${m.quotes.map((q) => `<blockquote>${esc(q)}</blockquote>`).join('')}
+       ${m.quotes.map((q, i) => `<blockquote><small>Evidence ${i + 1}</small>${esc(q)}</blockquote>`).join('')}
        ${groupDetails(m)}
        ${!m.enabled ? '<p>Resume folder monitoring before applying changes.</p>' : ''}
        ${!actionable && m.state !== 'error' ? '<p>Save a clearer or complete revision in the folder to continue.</p>' : ''}
@@ -553,6 +564,8 @@ function review() {
    '<div class="panel block center"><h2>No changes to review</h2><p>New proposals for this document will appear here.</p></div>'
  }
  <section class="panel block"><div class="row"><h2>Document history</h2>${canUndo ? btn('undo', 'Undo last change', 'undo') : ''}</div>
+ ${last?.sealed ? '<p>Undo stops here because a file in this change was refreshed.</p>' : ''}
+ ${data.backups.map((b) => btn('backup', 'Previous working copy · ' + esc(b.name) + ' · v' + b.version + ' · ' + date(b.created), 'download', 'batch', b.id)).join('')}
  ${data.history.map((h) => `<div class="item"><b>Version ${h.version} · ${JSON.parse(h.approvals).length} approved request${JSON.parse(h.approvals).length === 1 ? '' : 's'}</b><small>${date(h.created)} ${h.undone ? ' · Undone ' + date(h.undone) : ''}</small></div>${h.members.length > 1 ? `<details class="log"><summary>Linked files · ${h.members.length}</summary><p>Download current working copies</p>${downloadLinked(h.members)}</details>` : ''}`).join('') || '<p>No approved changes yet.</p>'}
  ${archived
    .map(
@@ -563,7 +576,7 @@ function review() {
  ${m.quotes.map((q) => `<blockquote>${esc(q)}</blockquote>`).join('')}${Object.entries(m.changes)
    .map(
      ([k, v]) =>
-       `<p>${esc(fileName(find(k).doc))} · ${esc(locationText(find(k)))} · ${v.picture ? 'Picture · ' + esc(v.picture.slice(0, 12)) : esc(v)}</p>`,
+       `<p>${m.archived || !find(k) ? 'Earlier location · ' + esc(k) : esc(fileName(find(k).doc)) + ' · ' + esc(locationText(find(k)))} · ${v.picture ? 'Picture · ' + esc(v.picture.slice(0, 12)) : esc(v)}</p>`,
    )
    .join('')}</details>`,
    )
@@ -640,6 +653,17 @@ async function handle(action, v) {
   if (action === 'example')
     await choose((await api('/api/example', { kind: v })).id, 'Documents', selected.length > 0)
   if (action === 'upload') $('#pptx').click()
+  if (action === 'latest') {
+    $('#latest').accept = '.' + data.doc.adapter
+    $('#latest').click()
+  }
+  if (action === 'backup') {
+    const previous = data.backups.find((b) => b.id === id)
+    await download(
+      `/api/documents/${active}/backups/${id}`,
+      previous.name.slice(0, -5) + ' - v' + previous.version + previous.name.slice(-5),
+    )
+  }
   if (action === 'download') {
     const which = id || active
     const name = fileName(which)
@@ -772,6 +796,75 @@ async function handle(action, v) {
     } else await decide('undo')
   }
   if (action === 'undoLinked') await decide('undo')
+}
+async function bringLatest(file) {
+  const id = active
+  const endpoint = '/api/documents/' + id + '/refresh'
+  const form = new FormData()
+  form.set('file', file)
+  const preview = await api(endpoint, form)
+  const options = new Map(preview.options.map((o) => [o.key, o]))
+  modal(
+    'Review the latest version',
+    `<form id="refresh-form">
+    <p>Replace <b>${esc(data.doc.name)} · v${preview.version}</b> with <b>${esc(file.name)}</b>. The incoming file keeps its own text and pictures.</p>
+    <div class="info">Check every suggested match. Old proposals close, shared destination context resets for this file, and earlier linked changes can no longer be undone. Download the previous working copy in Review.</div>
+    ${
+      preview.rows
+        .map(
+          (r, i) => `<section class="mapping"><b>${esc(r.instruction)}</b>
+    <small>Previous · ${esc(r.label)}</small>
+    ${r.picture ? pictureTag(r.digest, r.preview) : ''}
+    <label>${r.suggested ? 'Suggested match · verify' : 'Choose a destination'}<select required data-map="${i}">
+    <option value="">Choose a location</option>${preview.options
+      .filter((o) => o.picture === r.picture)
+      .map(
+        (o) =>
+          `<option value="${esc(o.key)}" ${o.key === r.suggested ? 'selected' : ''}>${esc(o.label.slice(0, 180))}</option>`,
+      )
+      .join('')}</select></label>
+    <div class="incoming"></div></section>`,
+        )
+        .join('') || '<p>No active reservations to transfer.</p>'
+    }
+    <p id="map-note" role="status"></p>
+    <div class="footer">${btn('close', 'Cancel')}<button class="primary" type="submit">Confirm latest version</button></div></form>`,
+    true,
+  )
+  const fields = [...dialog.querySelectorAll('[data-map]')]
+  const checkMap = () => {
+    const values = fields.map((s) => s.value)
+    for (const field of fields) {
+      const o = options.get(field.value)
+      field.closest('.mapping').querySelector('.incoming').innerHTML = o
+        ? esc(o.label) + (o.picture ? pictureTag(null, o.preview) : '')
+        : ''
+    }
+    const message = values.includes('')
+      ? 'Choose a destination for each unresolved item.'
+      : new Set(values).size !== values.length
+        ? 'Choose a different destination for each item.'
+        : ''
+    $('#map-note').textContent = message
+    $('#refresh-form button[type=submit]').disabled = !!message
+  }
+  checkMap()
+  $('#refresh-form').onchange = checkMap
+  $('#refresh-form').onsubmit = (e) => {
+    e.preventDefault()
+    run(async () => {
+      const mapping = Object.fromEntries(fields.map((field, i) => [preview.rows[i].key, field.value]))
+      form.set('decision', JSON.stringify({ review: preview.review, mapping }))
+      await api(endpoint, form)
+      await choose(id)
+      notify('Latest version saved. The previous copy is in Review.')
+    })
+  }
+}
+$('#latest').onchange = (e) => {
+  const file = e.target.files[0]
+  e.target.value = ''
+  if (file) run(() => bringLatest(file))
 }
 $('#pptx').onchange = (e) => {
   const file = e.target.files[0]

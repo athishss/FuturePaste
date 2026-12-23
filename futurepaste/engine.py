@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .core import Problem, check, database, now
 from .documents import ADAPTERS, targets
+from .evidence import check_value
 from .intelligence import output_slots
 from .sources import authorize, fingerprint
 
@@ -34,6 +35,9 @@ CREATE TABLE IF NOT EXISTS matches (
 CREATE TABLE IF NOT EXISTS changesets (
     id INTEGER PRIMARY KEY, doc INTEGER, version INTEGER, before TEXT, after TEXT,
     approvals TEXT, created INTEGER, undone INTEGER);
+CREATE TABLE IF NOT EXISTS backups (
+    id INTEGER PRIMARY KEY, doc INTEGER, version INTEGER, name TEXT, content BLOB, created INTEGER,
+    UNIQUE(doc,version));
 CREATE TABLE IF NOT EXISTS ai_log (
     id INTEGER PRIMARY KEY, provider TEXT, model TEXT, reservation INTEGER, source INTEGER, sent INTEGER,
     operation TEXT, payload TEXT, outcome TEXT);
@@ -55,15 +59,26 @@ def initialise(path, provider):
             db.execute("ALTER TABLE changesets ADD COLUMN batch INTEGER")
             db.execute("UPDATE changesets SET batch=id")
         db.execute("CREATE INDEX IF NOT EXISTS linked_history ON changesets(batch)")
+        if not any(c["name"] == "archived" for c in db.execute("PRAGMA table_info(matches)")):
+            db.execute("ALTER TABLE matches ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        if not any(c["name"] == "generation" for c in db.execute("PRAGMA table_info(reservations)")):
+            db.execute("ALTER TABLE reservations ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
         if not any(c["name"] == "method" for c in db.execute("PRAGMA table_info(sources)")):
             db.execute("ALTER TABLE sources ADD COLUMN method TEXT NOT NULL DEFAULT ''")
-        if not any(c["name"] == "image_cloud" for c in db.execute("PRAGMA table_info(folders)")):
+        previous_images = not any(
+            c["name"] == "image_cloud" for c in db.execute("PRAGMA table_info(folders)")
+        )
+        if previous_images:
             db.execute("ALTER TABLE folders ADD COLUMN image_cloud INTEGER NOT NULL DEFAULT 0")
-            # Re-index existing decks once. Preserve every previously addressable destination.
-            for row in db.execute("SELECT id,structure,original FROM documents WHERE adapter='pptx'"):
+        previous_index = not any(c["name"] == "sealed" for c in db.execute("PRAGMA table_info(changesets)"))
+        if previous_index:
+            db.execute("ALTER TABLE changesets ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0")
+        if previous_index or previous_images:
+            # Re-index existing files once. Preserve every previously addressable destination.
+            for row in db.execute("SELECT id,adapter,structure,original FROM documents"):
                 old = targets(json.loads(row["structure"]))
                 try:
-                    index = ADAPTERS["pptx"].inspect(row["original"])
+                    index = ADAPTERS[row["adapter"]].inspect(row["original"])
                 except Problem:
                     continue
                 updated = targets(index)
@@ -287,15 +302,51 @@ def cancel(db, rid):
     )
 
 
+def evidence_labels(selected, changes, quotes, request):
+    """Verify each distinct text output once and expand its citations to all destinations."""
+    labels = {}
+    checked = {}
+    for t in selected:
+        key = t["anchor"]
+        if t.get("kind") == "picture":
+            continue
+        value = changes.get(key)
+        if not isinstance(value, str):
+            return None
+        lookup = (value, t["format"])
+        if lookup not in checked:
+            checked[lookup] = check_value(value, quotes, request, t["format"])
+        if not checked[lookup]:
+            return None
+        labels[key] = checked[lookup]
+    return labels
+
+
 def proposals(db, did):
     rows = db.execute(
-        """SELECT m.*,s.digest,s.name,s.folder,s.method,s.seen,s.active AS live,r.active AS watching,
+        """SELECT m.*,s.digest,s.name,s.folder,s.method,s.seen,s.active AS live,r.active AS watching,r.instruction,r.targets,
                        f.enabled FROM matches m JOIN reservations r ON r.id=m.reservation
                        JOIN sources s ON s.id=m.source JOIN folders f ON s.folder=f.id
                        JOIN reservation_docs x ON x.reservation=r.id WHERE x.doc=? AND m.state!='ignored' ORDER BY m.id DESC""",
         (did,),
     )
-    return [{**r, "changes": json.loads(r["changes"]), "quotes": json.loads(r["quotes"])} for r in rows]
+    results = []
+    for row in rows:
+        r = dict(row)
+        request = r.pop("instruction")
+        selected = r.pop("targets")
+        r["changes"] = json.loads(r["changes"])
+        r["quotes"] = json.loads(r["quotes"])
+        r["labels"] = {}
+        if r["state"] in ("ready", "conflict") and r["changes"]:
+            support = evidence_labels(json.loads(selected), r["changes"], r["quotes"], request)
+            if support is None:
+                # Older builds could accept proposals that no longer pass the current checks.
+                r.update(state="uncertain", changes={}, reason="This value needs clearer evidence.")
+            else:
+                r["labels"] = support
+        results.append(r)
+    return results
 
 
 def apply(db, did, body, adapter):
@@ -310,7 +361,7 @@ def apply(db, did, body, adapter):
     approvals = []
     for mid in ids:
         row = db.execute(
-            """SELECT m.*,s.name,s.digest,s.active,f.path,f.enabled,r.targets,r.doc,r.active AS watching
+            """SELECT m.*,s.name,s.digest,s.active,f.path,f.enabled,r.targets,r.doc,r.instruction,r.active AS watching
                 FROM matches m JOIN sources s ON m.source=s.id JOIN folders f ON f.id=s.folder
                 JOIN reservations r ON r.id=m.reservation JOIN reservation_docs x ON x.reservation=r.id
                 WHERE m.id=? AND x.doc=?""",
@@ -334,6 +385,11 @@ def apply(db, did, body, adapter):
         selected = json.loads(row["targets"])
         check(
             edits and set(edits) == {t["anchor"] for t in selected}, "A complete proposal is required.", 409
+        )
+        check(
+            evidence_labels(selected, edits, json.loads(row["quotes"]), row["instruction"]) is not None,
+            "This value needs clearer evidence. Review the source again.",
+            409,
         )
         for t in selected:
             d, key = destination(t, row["doc"])
@@ -401,6 +457,7 @@ def undo(db, did, body):
         body = {"version": body}
     last = latest(db, did)
     check(last, "There is no matching version to undo.", 409)
+    check(not last["sealed"], "A refreshed file closed this undo history. Use its saved copy.", 409)
     rows = db.execute("SELECT * FROM changesets WHERE batch=?", (last["batch"],)).fetchall()
     for step in rows:
         d = step["doc"]
@@ -443,6 +500,14 @@ def state(db, did, provider, watcher, *, include_structure=True):
     ]
     base = dict(
         documents=docs,
+        skipped=[
+            dict(r)
+            for r in db.execute("""
+            SELECT m.id,m.reason,m.created,s.name,s.digest,r.instruction
+            FROM matches m JOIN reservations r ON m.reservation=r.id JOIN sources s ON m.source=s.id
+            WHERE r.active AND s.active AND m.state='ignored'
+            ORDER BY m.id DESC LIMIT 100""")
+        ],
         pendingTotal=db.execute("""SELECT count(*) FROM matches m JOIN sources s ON s.id=m.source
             JOIN reservations r ON r.id=m.reservation WHERE r.active AND s.active
             AND m.state IN ('ready','conflict','uncertain','partial','draft','error')""").fetchone()[0],
@@ -466,7 +531,7 @@ def state(db, did, provider, watcher, *, include_structure=True):
     history = [
         {**r, "members": json.loads(r["members"])}
         for r in db.execute(
-            """SELECT id,version,approvals,created,undone,batch,
+            """SELECT id,version,approvals,created,undone,batch,sealed,
             (SELECT json_group_array(doc) FROM changesets b WHERE b.batch=h.batch) AS members
             FROM changesets h WHERE h.doc=? ORDER BY id DESC""",
             (did,),
@@ -477,6 +542,12 @@ def state(db, did, provider, watcher, *, include_structure=True):
         "related": [document(db, d, include_structure=include_structure) for d in sorted(linked)],
         **base,
         "doc": document(db, did, include_structure=include_structure),
+        "backups": [
+            dict(b)
+            for b in db.execute(
+                "SELECT id,name,version,created FROM backups WHERE doc=? ORDER BY id DESC", (did,)
+            )
+        ],
         "reservations": requests,
         "matches": proposals(db, did),
         "history": history,

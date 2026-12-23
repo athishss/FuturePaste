@@ -10,7 +10,7 @@ The current Windows prototype links supported PowerPoint and Word elements. A re
 
 **Reading guide**  Sections 1–3 cover the experience, product decisions and first pilot. Sections 4–8 trace the document, source, AI, review and privacy boundaries. Sections 9–12 cover the repository, testing evidence, local verification and remaining work.
 
-**Baseline**  23 December 2026. Private repository [athishss/FuturePaste](https://github.com/athishss/FuturePaste). This handover describes the first version placed under Git control. The milestones below reconstruct the work from the project brief, code, tests and recorded evaluations.
+**Baseline**  23 December 2026. Public repository [athishss/FuturePaste](https://github.com/athishss/FuturePaste). This handover describes the initial commit, ae8418d. The milestones below reconstruct the work from the project brief, code, tests and recorded evaluations.
 
 ## 1. What Request Here means
 

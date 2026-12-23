@@ -878,6 +878,41 @@ button.word-part:focus-visible,
 .destination small {
   overflow-wrap: anywhere;
 }
+.mapping {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.mapping small,
+.mapping label,
+.mapping select {
+  display: block;
+  margin-top: 8px;
+}
+.mapping select {
+  width: 100%;
+  padding: 10px;
+  border: 1px solid #8eb2a7;
+  background: white;
+  color: var(--pine);
+  border-radius: 8px;
+}
+.mapping img {
+  display: block;
+  max-width: 100%;
+  max-height: 140px;
+  margin: 8px 0;
+}
+.incoming:not(:empty) {
+  background: #edf7f2;
+  padding: 12px;
+  margin-top: 8px;
+  font-size: 14px;
+  font-weight: 400;
+}
+#map-note {
+  color: #854a16;
+}
 @media (max-width: 875px) {
   .chapter {
     white-space: nowrap;

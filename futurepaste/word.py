@@ -24,25 +24,30 @@ def paragraph(p, name, anchor, *, cell=False):
     style = p.find(W + "pPr/" + W + "pStyle")
     style = style.get(W + "val", "") if style is not None else ""
     heading = style.lower().startswith(("heading", "title"))
+    marks = {W + "bookmarkStart", W + "bookmarkEnd", W + "proofErr"}
+    styles = [r.find(W + "rPr") for r in runs]
+    between = list(p)[p.index(runs[0]) + 1 : p.index(runs[-1])] if len(runs) > 1 else []
     simple = (
         anchor is not None
-        and len(runs) <= 1
-        and all(child.tag in (W + "pPr", W + "r") for child in p)
+        and len({etree.tostring(s, with_tail=False) if s is not None else None for s in styles}) <= 1
+        and all(child.tag in (W + "r", W + "proofErr") for child in between)
+        and all(child.tag in (W + "pPr", W + "r") or child.tag in marks for child in p)
         and not any(
             child.tag in (W + "pPrChange", W + "rPrChange", W + "vanish", W + "del", W + "ins")
             for child in p.iter()
         )
     )
-    if runs:
+    for run in runs:
         simple = (
             simple
-            and len(runs[0].findall(W + "t")) <= 1
-            and all(child.tag in (W + "rPr", W + "t") for child in runs[0])
+            and len(run.findall(W + "t")) <= 1
+            and all(child.tag in (W + "rPr", W + "t") for child in run)
         )
     return dict(
         name=name,
         kind="Cell" if cell else "Heading" if heading else "Paragraph",
         style=style,
+        paragraphId=p.get("{http://schemas.microsoft.com/office/word/2010/wordml}paraId"),
         text=text,
         editable=simple,
         **({"anchor": anchor} if simple else {}),
@@ -175,6 +180,13 @@ class Word:
                 run = p.find(W + "r")
                 if run is None:
                     run = etree.SubElement(p, W + "r")
+                    end = p.find(W + "bookmarkEnd")
+                    if end is not None:
+                        end.addprevious(run)
+                for extra in p.findall(W + "r")[1:]:
+                    tail = extra.find(W + "t")
+                    if tail is not None:
+                        tail.text = ""
                 t = run.find(W + "t")
                 if t is None:
                     t = etree.SubElement(run, W + "t")

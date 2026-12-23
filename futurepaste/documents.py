@@ -32,17 +32,33 @@ def color(node, default=None):
     return default
 
 
-def contents(body, is_title=False):
-    """A single plain paragraph, including empty ones. Leave styled spans and fields alone."""
-    ps = body.findall(qn("a:p"))
-    text = "\n".join("".join(t.text or "" for t in p.iter(qn("a:t"))) for p in ps)
-    runs = body.findall(".//" + qn("a:r"))
+def lines(body):
+    """Keep paragraph and soft break boundaries so edits cannot consume neighbouring bullets."""
+    for p in body.findall(qn("a:p")):
+        group = []
+        for node in p:
+            if node.tag == qn("a:br"):
+                yield p, group, node
+                group = []
+            elif node.tag not in (qn("a:pPr"), qn("a:endParaRPr")):
+                group.append(node)
+        yield p, group, p.find(qn("a:endParaRPr"))
+
+
+def line_content(line, is_title=False):
+    p, elements, _ = line
+    text = "".join(t.text or "" for e in elements for t in e.iter(qn("a:t")))
+    runs = [e for e in elements if e.tag == qn("a:r")]
     props = runs[0].find(qn("a:rPr")) if runs else None
-    forbidden = (qn("a:br"), qn("a:fld"), qn("a:hlinkClick"), qn("a:hlinkMouseOver"))
-    simple = len(ps) == 1 and len(runs) <= 1 and not any(e.tag in forbidden for e in body.iter())
-    if runs:
-        simple = simple and len(runs[0].findall(qn("a:t"))) == 1
-    para = ps[0].find(qn("a:pPr")) if ps else None
+    forbidden = (qn("a:hlinkClick"), qn("a:hlinkMouseOver"))
+    styles = [r.find(qn("a:rPr")) for r in runs]
+    simple = (
+        len(runs) == len(elements)
+        and all(len(r.findall(qn("a:t"))) == 1 for r in runs)
+        and not any(e.tag in forbidden for e in p.iter())
+        and len({etree.tostring(s, with_tail=False) if s is not None else None for s in styles}) <= 1
+    )
+    para = p.find(qn("a:pPr"))
     default = para.find(qn("a:defRPr")) if para is not None else None
     attrs = dict(default.attrib) if default is not None else {}
     if props is not None:
@@ -57,6 +73,29 @@ def contents(body, is_title=False):
         align={"ctr": "center", "r": "right"}.get(align, "left"),
         ink=color(props, color(default)),
     )
+
+
+def add_lines(items, base, body, anchor, allowed, title=False, allow_empty=True):
+    rows = list(lines(body))
+    if not rows:
+        items.append(base)
+        return
+    for i, row in enumerate(rows):
+        item = {**base, **line_content(row, title)}
+        marker = row[0].find(qn("a:pPr") + "/" + qn("a:buChar"))
+        if marker is not None and (not i or rows[i - 1][0] is not row[0]):
+            item["bullet"] = marker.get("char", "")[:1]
+        item["editable"] &= allowed and (allow_empty or bool(item["text"].strip()))
+        local = anchor
+        if len(rows) > 1:
+            local += f"/line{i}"
+            item.update(line=i, name=f"{base['name']} · Line {i + 1}")
+            if base["rect"]:
+                x, y, w, h = base["rect"]
+                item["rect"] = [x, y + i * h / len(rows), w, h / len(rows)]
+        if item["editable"]:
+            item["anchor"] = local
+        items.append(item)
 
 
 def geometry(shape):
@@ -93,7 +132,7 @@ def slide_index(slide, ordinal):
                 for ci, cell in enumerate(row.cells):
                     w, h = s.table.columns[ci].width.pt, row.height.pt
                     if not cell.is_spanned:
-                        item = {**base, **contents(cell._tc.txBody)}
+                        item = base.copy()
                         item.update(
                             kind="Cell",
                             name=f"{s.name} · R{ri + 1} C{ci + 1}",
@@ -102,10 +141,13 @@ def slide_index(slide, ordinal):
                             column=ci,
                             fill=color(cell._tc.find(qn("a:tcPr")), "#f3f6f5"),
                         )
-                        item["editable"] &= allowed and not cell.is_merge_origin
-                        if item["editable"]:
-                            item["anchor"] = anchor + f"/r{ri}c{ci}"
-                        items.append(item)
+                        add_lines(
+                            items,
+                            item,
+                            cell._tc.txBody,
+                            anchor + f"/r{ri}c{ci}",
+                            allowed and not cell.is_merge_origin,
+                        )
                     left += w
                 y += row.height.pt
             continue
@@ -117,15 +159,17 @@ def slide_index(slide, ordinal):
             title = ph is not None and ph.get("type") in ("title", "ctrTitle")
             body = s._element.find(qn("p:txBody"))
             if body is not None:
-                base.update(contents(body, title))
                 base["kind"] = "Title" if title else "Placeholder" if ph is not None else "Text"
-                base["editable"] &= allowed and (
-                    s.is_placeholder
-                    or s.shape_type == MSO_SHAPE_TYPE.TEXT_BOX
-                    or bool(base["text"].strip())
+                add_lines(
+                    items,
+                    base,
+                    body,
+                    anchor,
+                    allowed,
+                    title,
+                    s.is_placeholder or s.shape_type == MSO_SHAPE_TYPE.TEXT_BOX,
                 )
-                if base["editable"]:
-                    base["anchor"] = anchor
+                continue
         elif s.has_chart:
             base["kind"] = "Chart"
         items.append(base)
@@ -160,23 +204,29 @@ def replace_text(root, target, value):
         body = cell.find(qn("a:txBody"))
     else:
         body = shape.find(qn("p:txBody"))
-    current = contents(body)
+    rows = list(lines(body))
+    index = target.get("line", 0)
+    check(index < len(rows) and ("line" in target or len(rows) == 1), "Line changed.", 409)
+    current = line_content(rows[index])
     check(
         current["editable"] and current["text"] == target["text"],
         "Destination changed. Reimport the file.",
         409,
     )
-    p = body.find(qn("a:p"))
-    run = p.find(qn("a:r"))
-    if run is None:
+    p, runs, end = rows[index]
+    if runs:
+        run = runs[0]
+        for redundant in runs[1:]:
+            redundant.find(qn("a:t")).text = ""
+    else:
         run = etree.Element(qn("a:r"))
-        end = p.find(qn("a:endParaRPr"))
         if end is not None:
             from copy import deepcopy
 
-            props = deepcopy(end)
-            props.tag = qn("a:rPr")
-            run.append(props)
+            if end.tag == qn("a:endParaRPr"):
+                props = deepcopy(end)
+                props.tag = qn("a:rPr")
+                run.append(props)
             end.addprevious(run)
         else:
             p.append(run)

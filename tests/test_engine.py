@@ -356,7 +356,9 @@ def test_empty_placeholder_and_nonstandard_fonts():
     slide.shapes.title.text = "Different theme"
     slide.shapes.title.text_frame.paragraphs[0].runs[0].font.name = "Georgia"
     bold = slide.shapes.add_textbox(Pt(20), Pt(10), Pt(240), Pt(40)).text_frame.paragraphs[0]
-    bold.add_run().text = "Read"
+    mixed = bold.add_run()
+    mixed.text = "Read"
+    mixed.font.bold = True
     bold.add_run().text = " only"
     io = BytesIO()
     p.save(io)
