@@ -1,0 +1,1 @@
+"""FuturePaste regression tests."""

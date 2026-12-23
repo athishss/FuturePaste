@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FuturePaste · Documents</title>
+    <link rel="icon" href="/static/logo.svg" />
+    <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/workspace.css" />
+    <script type="module" src="/static/workspace.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="shell top">
+        <a href="/" class="brand"><img width="33" height="33" src="/static/logo.svg" alt="" />FuturePaste</a>
+        <nav id="nav" aria-label="Workspace"></nav>
+        <button id="cloud" class="cloud" data-do="privacy">AI settings</button>
+      </div>
+    </header>
+    <main class="shell" id="main"><p>Opening workspace…</p></main>
+    <input type="file" id="pptx" hidden accept=".pptx,.docx" />
+    <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

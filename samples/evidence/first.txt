@@ -1,0 +1,1 @@
+The final, held-out test accuracy for Model B is 94%. Model A scored 91% on the same test set.

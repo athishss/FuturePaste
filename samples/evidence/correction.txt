@@ -1,0 +1,1 @@
+Correction to the final test results. The previous Model B score is withdrawn. The corrected held-out test accuracy for Model B is 89%. Model A remains at 91%.
