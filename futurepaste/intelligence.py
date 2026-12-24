@@ -93,10 +93,13 @@ def extract(text, request, plan, budget):
     """Rank sections using model-expanded concepts, without using the filename."""
     words = terms(request + " " + " ".join(plan["concepts"]))
     parts = []
-    for line in text.splitlines():
+    lines = []
+    for number, line in enumerate(text.splitlines()):
         if not line.strip():
             continue
-        parts.extend(line[n : n + 500] for n in range(0, len(line), 500))
+        for n in range(0, len(line), 500):
+            parts.append(line[n : n + 500])
+            lines.append(number)
     ranked = sorted(((len(terms(part) & words), i) for i, part in enumerate(parts)), reverse=True)
     if not ranked or ranked[0][0] == 0:
         return ""
@@ -115,7 +118,7 @@ def extract(text, request, plan, budget):
         else:
             required.update(j for j in (i - 1, i + 1) if 0 <= j < len(parts) and qualifier.search(parts[j]))
         group = required - selected
-        cost = sum(len(parts[j]) + 1 for j in group)
+        cost = sum(len(parts[j]) + 2 for j in group)
         if cost <= budget:
             selected.update(group)
             budget -= cost
@@ -123,7 +126,18 @@ def extract(text, request, plan, budget):
             break
     if not selected:
         raise ProviderError("The relevant excerpt exceeds the configured limit.")
-    return "\n".join(parts[i] for i in sorted(selected))
+    # Never make fields from separate records look like adjacent lines.
+    result = []
+    previous = None
+    for i in sorted(selected):
+        if previous is not None:
+            if i != previous + 1 or lines[i] > lines[previous] + 1:
+                result.append("\n\n")
+            elif lines[i] != lines[previous]:
+                result.append("\n")
+        result.append(parts[i])
+        previous = i
+    return "".join(result)
 
 
 def output_slots(targets):
@@ -175,7 +189,7 @@ def validate_plan(data):
         raise ProviderError("Invalid interpretation. Review the instruction and retry.") from None
 
 
-def validate_match(data, excerpt, targets, picture_digest=None, request=""):
+def validate_match(data, excerpt, targets, picture_digest=None, request="", *, source=None):
     try:
         decision = Assessment.model_validate(data)
     except ValidationError:
@@ -184,16 +198,8 @@ def validate_match(data, excerpt, targets, picture_digest=None, request=""):
     if status == "unrelated":
         return "ignored", {}, [], ""
     quotes = decision.quotes
-    # A substring of a larger number or a negated value is not an exact numerical citation.
-    if any(
-        not q
-        or q not in excerpt
-        or (q[0].isdigit() and not re.search(r"(?<![\d.,+\-−])" + re.escape(q), excerpt))
-        or (
-            q[-1].isdigit() and not re.search(re.escape(q) + r"(?!\d|[.,]\d|%|\s+percent\b)", excerpt, re.I)
-        )
-        for q in quotes
-    ):
+    source = excerpt if source is None else source
+    if not evidence.genuine_quotes(quotes, excerpt) or not evidence.genuine_quotes(quotes, source):
         return "uncertain", {}, [], "The cited passage could not be found. Provide clearer evidence."
     if status not in ("final", "corrected"):
         return status, {}, quotes, decision.reason
@@ -212,6 +218,12 @@ def validate_match(data, excerpt, targets, picture_digest=None, request=""):
             quotes,
             "This source contains a draft or an explicit caveat. Can you confirm it?",
         )
+    if evidence.date_conflict(quotes, source):
+        return "uncertain", {}, quotes, "The same record contains another date. Check which date applies."
+    if any(t.get("kind") == "picture" for t in targets) and not evidence.picture_approval(
+        request, quotes, source
+    ):
+        return "uncertain", {}, quotes, "The description needs to confirm approval of this picture itself."
     changes = {}
     verified = {}
     for slot, target in zip(slots, targets):
@@ -229,12 +241,12 @@ def validate_match(data, excerpt, targets, picture_digest=None, request=""):
             or SENSITIVE.search(output.value)
             or not verified[slot]
         ):
-            return (
-                "uncertain",
-                {},
-                quotes,
-                "A proposed value could not be verified against the quoted source.",
-            )
+            reason = "The quote does not clearly connect this value to the requested subject and measurement."
+            if evidence.DAY.fullmatch(output.value) or evidence.ISO.fullmatch(output.value):
+                reason = "Check that one confirmed date belongs to the requested subject in the same record."
+            elif len(set(evidence.named(output.value))) > 1:
+                reason = "Check both names, their values and the direction of the comparison."
+            return "uncertain", {}, quotes, reason
         formatted, _ = dependencies.compose(target, output.value, quotes, request)
         if formatted is None:
             if "comparison" in target:

@@ -14,6 +14,8 @@ from watchdog.observers import Observer
 from . import parsers, pictures
 from .core import check, database, now
 
+DUPLICATE = "Duplicate content"
+
 
 @dataclass(frozen=True)
 class Revision:
@@ -74,13 +76,39 @@ def ingest(db, revision):
         )
 
 
+def recover_duplicates(db, retired=None):
+    """Return one surviving copy to the queue when a pending original disappears.
+
+    Only a stale, unarchived match can transfer responsibility. An approval,
+    dismissal, superseded version or undo must never be replayed this way.
+    """
+    db.execute(
+        """DELETE FROM matches WHERE id IN (
+            SELECT MIN(m.id) FROM matches m JOIN sources copy ON copy.id=m.source
+            JOIN sources old ON old.folder=copy.folder AND old.digest=copy.digest AND NOT old.active
+            JOIN matches first ON first.source=old.id AND first.reservation=m.reservation
+            WHERE m.state='ignored' AND m.reason=? AND copy.active AND NOT m.archived
+              AND (? IS NULL OR old.id=?)
+              AND first.state='stale' AND NOT first.archived
+              AND NOT EXISTS (
+                SELECT 1 FROM matches other JOIN sources s ON s.id=other.source
+                WHERE other.reservation=m.reservation AND s.folder=copy.folder AND s.digest=copy.digest
+                  AND (s.active OR other.id>first.id)
+                  AND NOT (other.state='ignored' AND other.reason=?))
+            GROUP BY m.reservation,copy.folder,copy.digest
+        )""",
+        (DUPLICATE, retired, retired, DUPLICATE),
+    )
+
+
 def retire(db, source_id):
     db.execute("UPDATE sources SET active=0 WHERE id=?", (source_id,))
     db.execute(
         """UPDATE matches SET state='stale' WHERE source=? AND state NOT IN
-                ('applied','undone','declined','ignored')""",
+                ('applied','undone','declined','ignored','superseded','unchanged')""",
         (source_id,),
     )
+    recover_duplicates(db, source_id)
 
 
 def authorize(db, root):
@@ -106,6 +134,9 @@ class LocalFolders(FileSystemEventHandler):
         self.settle = settle
         self.pending = {}
         self.known = {}
+        self.dirty = set()
+        self.event_lock = threading.Lock()
+        self.next_audit = time.monotonic() + 300
         self.observer = None
         self.watched = {}
         self.wake = threading.Event()
@@ -114,6 +145,11 @@ class LocalFolders(FileSystemEventHandler):
 
     def on_any_event(self, event):
         if event.event_type in ("created", "moved", "deleted", "modified", "closed"):
+            if not event.is_directory:
+                with self.event_lock:
+                    self.dirty.add(Path(event.src_path))
+                    if event.dest_path:
+                        self.dirty.add(Path(event.dest_path))
             self.wake.set()
 
     def current(self, source):
@@ -130,6 +166,17 @@ class LocalFolders(FileSystemEventHandler):
             folders = {
                 row["id"]: Path(row["path"]) for row in db.execute("SELECT * FROM folders WHERE enabled")
             }
+        # Same-size saves may preserve the Windows file timestamps. Consume
+        # file events on the scanner thread and periodically cover missed events.
+        with self.event_lock:
+            dirty, self.dirty = self.dirty, set()
+        if time.monotonic() >= self.next_audit:
+            self.known.clear()
+            self.next_audit = time.monotonic() + 300
+        if dirty:
+            roots = {root: fid for fid, root in folders.items()}
+            for path in dirty:
+                self.known.pop((roots.get(path.parent), path.name), None)
         missing = []
         for fid, root in folders.items():
             try:
@@ -153,8 +200,7 @@ class LocalFolders(FileSystemEventHandler):
         paths = [
             p
             for p in root.iterdir()
-            if p.suffix.lower() in parsers.SUFFIXES | pictures.SUFFIXES
-            and not p.name.startswith((".", "~"))
+            if p.suffix.lower() in parsers.SUFFIXES | pictures.SUFFIXES and not p.name.startswith((".", "~"))
         ]
         names = {p.name for p in paths}
         with database(self.path) as db:
@@ -186,6 +232,7 @@ class LocalFolders(FileSystemEventHandler):
         stamp = (before.st_mtime_ns, before.st_size, before.st_ctime_ns)
         if self.known.get(key) == stamp and old:
             return
+        self.known.pop(key, None)
         if before.st_size > parsers.MAX_BYTES:
             data = b""
             digest = "oversize:" + str(stamp)

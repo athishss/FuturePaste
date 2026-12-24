@@ -137,12 +137,18 @@ def test_image_permission_and_versioned_replacement(tmp_path):
     file.write_bytes(chart([10, 25, 19], "Correction to approved Atlas usage chart"))
     f.ws.source.reconcile()
     f.work()
+    assert state()["matches"][0]["state"] == "uncertain"
+    assert download() == copy1
+    approved = chart([10, 25, 19], "Correction. This new Atlas usage chart is approved.")
+    file.write_bytes(approved)
+    f.ws.source.reconcile()
+    f.work()
     fix = state()["matches"][0]
     assert fix["evidence_type"] == "corrected"
     assert download() != raw
     file.write_bytes(image_bytes())
     f.post(url + "review", dict(action="apply", version=2, ids=[fix["id"]]), 409)
-    file.write_bytes(chart([10, 25, 19], "Correction to approved Atlas usage chart"))
+    file.write_bytes(approved)
     f.post(url + "review", dict(action="apply", version=2, ids=[fix["id"]]))
     file.unlink()
     f.ws.source.reconcile()

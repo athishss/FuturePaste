@@ -9,6 +9,13 @@ from .documents import ADAPTERS
 from .sources import fingerprint
 
 
+def preview_location(adapter, item, value, headings):
+    preview = adapter.preview(item, value)
+    if headings:
+        preview["label"] = " · ".join((*headings, preview["label"]))
+    return preview
+
+
 def inspect(db, did, filename, raw, decision=None):
     doc = engine.document(db, did)
     check(
@@ -19,6 +26,8 @@ def inspect(db, did, filename, raw, decision=None):
     structure = adapter.inspect(raw)
     incoming = adapter.targets(structure)
     current = adapter.targets(doc["structure"])
+    old_values = engine.current_values(doc)
+    new_values = {key: item["text"] for key, item in incoming.items()}
     requests = [
         dict(r)
         for r in db.execute(
@@ -29,6 +38,7 @@ def inspect(db, did, filename, raw, decision=None):
     ]
     members = {did}
     required = {}
+    changed_comparisons = set()
     for req in requests:
         req["targets"] = json.loads(req["targets"])
         for dest in req["targets"]:
@@ -36,11 +46,13 @@ def inspect(db, did, filename, raw, decision=None):
             members.add(d)
             if d == did:
                 required[local] = req
+                if "comparison" in dest:
+                    peer_score = dependencies.comparison_score(new_values, dest["comparison"])
+                    if not peer_score or peer_score != dest["comparison"][2]:
+                        changed_comparisons.add(local)
     # A refreshed file can already contain a flattened approval. Remember the
     # original even then, so a later import of an older draft cannot erase it.
-    origins = {
-        row["anchor"]: row for row in db.execute("SELECT * FROM refresh_origins WHERE doc=?", (did,))
-    }
+    origins = {row["anchor"]: row for row in db.execute("SELECT * FROM refresh_origins WHERE doc=?", (did,))}
     approved = {k: json.loads(r["approved"]) for k, r in origins.items()}
     approved.update(doc["overlay"])
     for key in approved:
@@ -68,13 +80,18 @@ def inspect(db, did, filename, raw, decision=None):
         for key, req in required.items():
             item = current[key]
             value = approved.get(key, item["text"])
+            headings = dependencies.cell_labels(old_values, key)
+            suggested = suggestions[key]
+            if suggested and headings != dependencies.cell_labels(new_values, suggested):
+                suggested = None
             rows.append(
                 dict(
                     key=key,
                     instruction=req["instruction"] if req else "Previously approved edit",
                     stopped=req is None,
-                    **adapter.preview(item, value),
-                    suggested=suggestions[key],
+                    **preview_location(adapter, item, value, headings),
+                    suggested=suggested,
+                    comparisonChanged=key in changed_comparisons,
                     digest=value["picture"] if isinstance(value, dict) else None,
                     original=original_sig[key],
                     approved=active_sig[key] if key in approved else None,
@@ -87,7 +104,7 @@ def inspect(db, did, filename, raw, decision=None):
             options=[
                 dict(
                     key=k,
-                    **adapter.preview(item, item["text"]),
+                    **preview_location(adapter, item, item["text"], dependencies.cell_labels(new_values, k)),
                     signature=incoming_sig[k],
                 )
                 for k, item in incoming.items()
@@ -121,6 +138,13 @@ def inspect(db, did, filename, raw, decision=None):
         if old not in approved:
             continue
         received = incoming_sig[new]
+        if old in changed_comparisons and received != active_sig[old]:
+            conflicts.add(old)
+            check(
+                choices.get(old) == "incoming",
+                "The comparison table changed. Keep the incoming text and review the next correction.",
+            )
+            continue
         if received not in (active_sig[old], original_sig[old]):
             conflicts.add(old)
             check(
@@ -148,6 +172,17 @@ def inspect(db, did, filename, raw, decision=None):
     db.execute(
         "UPDATE changesets SET sealed=1 WHERE batch IN (SELECT batch FROM changesets WHERE doc=?)", (did,)
     )
+    # A sealed new-file approval cannot be undone before its parent. Close
+    # the parent's entire batch as well, including its other linked copies.
+    db.execute(
+        """UPDATE changesets SET sealed=1 WHERE batch IN (
+            SELECT h.batch FROM changesets h JOIN json_each(h.approvals) a
+            JOIN extra_reviews e ON e.parent=a.value
+            WHERE e.doc=? AND e.state='applied' AND h.undone IS NULL
+        )""",
+        (did,),
+    )
+    refreshed = {**new_values, **overlay}
     for req in requests:
         shared = False
         for t in req["targets"]:
@@ -159,6 +194,8 @@ def inspect(db, did, filename, raw, decision=None):
                 del t["context"]
                 shared = True
             new = mapping[key]
+            if "comparison" in t:
+                t["comparison"][2] = dependencies.comparison_score(refreshed, t["comparison"])
             if "frame" in t and new not in overlay:
                 # Future revisions must preserve the reviewed label, even if it was edited outside the app.
                 fresh = dependencies.frame(incoming[new]["text"])
@@ -166,7 +203,11 @@ def inspect(db, did, filename, raw, decision=None):
                     t["frame"] = fresh[1]
                 else:
                     t.pop("frame")
-            if t.get("reason") and (choices.get(key) == "incoming" or new != key):
+            if t.get("reason") and (
+                choices.get(key) == "incoming"
+                or new != key
+                or dependencies.cell_labels(old_values, key) != dependencies.cell_labels(new_values, new)
+            ):
                 t["reason"] = "Location reviewed during file refresh"
             if "local" in t:
                 t.update(local=new, anchor=f"{did}:{new}")

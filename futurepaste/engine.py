@@ -6,9 +6,9 @@ from pathlib import Path
 from . import dependencies, late
 from .core import Problem, check, database, now
 from .documents import ADAPTERS, targets
-from .evidence import check_value
+from .evidence import check_value, date_conflict, genuine_quotes, picture_approval
 from .intelligence import COMMAND, SENSITIVE, output_slots
-from .sources import authorize, fingerprint
+from .sources import authorize, fingerprint, recover_duplicates
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS privacy (
@@ -58,9 +58,7 @@ def initialise(path, provider):
         for sql in (SCHEMA + late.SCHEMA).split(";"):
             if sql.strip():
                 db.execute(sql)
-        db.execute(
-            "INSERT OR IGNORE INTO reservation_docs(reservation,doc) SELECT id,doc FROM reservations"
-        )
+        db.execute("INSERT OR IGNORE INTO reservation_docs(reservation,doc) SELECT id,doc FROM reservations")
         if not any(c["name"] == "batch" for c in db.execute("PRAGMA table_info(changesets)")):
             db.execute("ALTER TABLE changesets ADD COLUMN batch INTEGER")
             db.execute("UPDATE changesets SET batch=id")
@@ -90,14 +88,10 @@ def initialise(path, provider):
                     continue
                 updated = targets(index)
                 if all(
-                    k in updated
-                    and item["text"] == updated[k]["text"]
-                    and item["kind"] == updated[k]["kind"]
+                    k in updated and item["text"] == updated[k]["text"] and item["kind"] == updated[k]["kind"]
                     for k, item in old.items()
                 ):
-                    db.execute(
-                        "UPDATE documents SET structure=? WHERE id=?", (json.dumps(index), row["id"])
-                    )
+                    db.execute("UPDATE documents SET structure=? WHERE id=?", (json.dumps(index), row["id"]))
             db.execute("PRAGMA user_version=1")
         db.execute(
             "INSERT OR IGNORE INTO privacy(id,provider,model) VALUES(1,?,?)",
@@ -113,6 +107,7 @@ def initialise(path, provider):
         if not db.execute("SELECT 1 FROM folders").fetchone():
             authorize(db, str(inbox.resolve()))
         db.execute("UPDATE ai_log SET outcome='interrupted' WHERE outcome='sending'")
+        recover_duplicates(db)
 
 
 def policy(db):
@@ -192,9 +187,7 @@ def working_copy(db, did):
     edits = doc["overlay"].copy()
     for key, value in edits.items():
         if isinstance(value, dict):
-            asset = db.execute(
-                "SELECT content FROM pictures WHERE digest=?", (value["picture"],)
-            ).fetchone()
+            asset = db.execute("SELECT content FROM pictures WHERE digest=?", (value["picture"],)).fetchone()
             check(asset, "The saved image is unavailable.", 409)
             edits[key] = asset["content"]
     return doc["name"], ADAPTERS[doc["adapter"]].render(raw, doc["structure"], edits)
@@ -297,6 +290,7 @@ def reserve(db, did, body):
     for doc in docs.values():
         check_version(body, doc, did)
     templates = {}
+    continue_discovery = False
     if body.get("replaces") is not None:
         rid = body["replaces"]
         check(
@@ -315,12 +309,15 @@ def reserve(db, did, body):
             requested[0].get("doc", did),
             requested[0].get("anchor"),
         )
+        continue_discovery = (
+            same_seed and previous[0].get("discover") and body.get("continueDiscovery", True) is True
+        )
         for t in previous:
             if "frame" in t or t.get("reason"):
                 templates[destination(t, old["doc"])] = {
                     k: t[k]
-                    for k in ("frame", "comparison", "reason")
-                    if k in t and (k != "comparison" or same_seed)
+                    for k in ("frame", "comparison", "reason", "added")
+                    if k in t and (k not in ("comparison", "added") or same_seed)
                 }
         cancel(db, rid)
     occupied = occupied_targets(db)
@@ -329,9 +326,7 @@ def reserve(db, did, body):
         seed = first.get("anchor")
         templates = find_related(db, docs, did, seed, instruction, occupied)
         excluded = body.get("exclude", [])
-        check(
-            isinstance(excluded, list) and all(isinstance(k, str) for k in excluded), "Invalid exclusions."
-        )
+        check(isinstance(excluded, list) and all(isinstance(k, str) for k in excluded), "Invalid exclusions.")
         for d, k in list(templates):
             if (d, k) != (did, seed) and f"{d}:{k}" in excluded:
                 del templates[d, k]
@@ -368,7 +363,7 @@ def reserve(db, did, body):
             slot["context"] = docs[d]["overlay"].get(key, elements[d][key]["text"])[:300]
         saved.append(slot)
         occupied.add((d, key))
-    if body.get("discover") is True and len(body["targets"]) == 1:
+    if continue_discovery or (body.get("discover") is True and len(body["targets"]) == 1):
         saved[0]["discover"] = True
     check(
         len(set(output_slots(saved))) <= 12,
@@ -394,8 +389,12 @@ def cancel(db, rid):
     )
 
 
-def evidence_labels(selected, changes, quotes, request):
+def evidence_labels(selected, changes, quotes, request, source):
     """Reconstruct local edits and verify the source before display and approval."""
+    if not quotes or not genuine_quotes(quotes, source) or date_conflict(quotes, source):
+        return None
+    if any(t.get("kind") == "picture" for t in selected) and not picture_approval(request, quotes, source):
+        return None
     labels = {}
     checked = {}
     main = None
@@ -436,6 +435,19 @@ def evidence_labels(selected, changes, quotes, request):
     return labels
 
 
+def comparison_current(db, primary, selected, changes, *, working=None):
+    """Check the table again if another request edited the peer after discovery."""
+    for target in selected:
+        if "comparison" not in target or target["anchor"] not in changes:
+            continue
+        did, _ = destination(target, primary)
+        doc = working[did] if working is not None else document(db, did)
+        expected = target["comparison"]
+        if not expected[2] or dependencies.comparison_score(current_values(doc), expected) != expected[2]:
+            return False
+    return True
+
+
 def manual_groups(selected):
     """One entry for identical outputs. Local comparison sentences can be typed separately."""
     groups = {}
@@ -449,7 +461,8 @@ def manual_groups(selected):
 
 def proposals(db, did):
     rows = db.execute(
-        """SELECT m.*,s.digest,s.name,s.folder,s.method,s.seen,s.active AS live,r.active AS watching,r.instruction,r.targets,
+        """SELECT m.*,s.digest,s.name,s.folder,s.method,s.seen,s.active AS live,r.active AS watching,r.instruction,r.targets,r.doc AS primary_doc,
+                       CASE WHEN m.state IN ('ready','conflict','uncertain','draft','partial') THEN s.text END AS original_text,
                        f.enabled FROM matches m JOIN reservations r ON r.id=m.reservation
                        JOIN sources s ON s.id=m.source JOIN folders f ON s.folder=f.id
                        JOIN reservation_docs x ON x.reservation=r.id WHERE x.doc=? AND m.state!='ignored' ORDER BY m.id DESC""",
@@ -458,17 +471,32 @@ def proposals(db, did):
     results = []
     for row in rows:
         r = dict(row)
+        primary = r.pop("primary_doc")
+        source = r.pop("original_text")
         request = r.pop("instruction")
         selected = json.loads(r.pop("targets"))
         r["revision"] = fingerprint(row["targets"].encode())
         r["changes"] = json.loads(r["changes"])
         r["quotes"] = json.loads(r["quotes"])
         r["labels"] = {}
+        if source is not None and not genuine_quotes(r["quotes"], source):
+            r.update(
+                state="uncertain",
+                changes={},
+                quotes=[],
+                reason="The saved quote no longer matches the source.",
+            )
         if r["state"] in ("ready", "conflict") and r["changes"]:
-            support = evidence_labels(selected, r["changes"], r["quotes"], request)
+            support = evidence_labels(selected, r["changes"], r["quotes"], request, source)
             if support is None:
                 # Older builds could accept proposals that no longer pass the current checks.
                 r.update(state="uncertain", changes={}, reason="This value needs clearer evidence.")
+            elif not comparison_current(db, primary, selected, r["changes"]):
+                r.update(
+                    state="uncertain",
+                    changes={},
+                    reason="The comparison table changed. Check both values before applying.",
+                )
             else:
                 r["labels"] = support
         if r["quotes"] and r["state"] in ("ready", "uncertain", "draft", "partial", "conflict"):
@@ -482,7 +510,7 @@ def typed_review(db, did, body, adapter):
     mid = body.get("id")
     check(type(mid) is int and not body.get("ids"), "Review a single proposal.")
     row = db.execute(
-        """SELECT m.*,r.targets,r.doc,r.active AS watching,s.name,s.digest,s.active,f.enabled,f.path
+        """SELECT m.*,r.targets,r.doc,r.active AS watching,s.name,s.digest,s.active,s.text,f.enabled,f.path
         FROM matches m JOIN reservations r ON m.reservation=r.id JOIN reservation_docs x ON x.reservation=r.id
         JOIN sources s ON s.id=m.source JOIN folders f ON s.folder=f.id WHERE m.id=? AND x.doc=?""",
         (mid, did),
@@ -494,6 +522,7 @@ def typed_review(db, did, body, adapter):
         and row["enabled"]
         and row["state"] in ("ready", "uncertain", "draft", "partial", "conflict")
         and json.loads(row["quotes"])
+        and genuine_quotes(json.loads(row["quotes"]), row["text"])
         and adapter.current(row),
         "Check the latest source and proposal before typing.",
         409,
@@ -563,7 +592,7 @@ def apply(db, did, body, adapter, *, typed=None):
     approvals = []
     for mid in ids:
         row = db.execute(
-            """SELECT m.*,s.name,s.digest,s.active,f.path,f.enabled,r.targets,r.doc,r.instruction,r.active AS watching
+            """SELECT m.*,s.name,s.digest,s.active,s.text,f.path,f.enabled,r.targets,r.doc,r.instruction,r.active AS watching
                 FROM matches m JOIN sources s ON m.source=s.id JOIN folders f ON f.id=s.folder
                 JOIN reservations r ON r.id=m.reservation JOIN reservation_docs x ON x.reservation=r.id
                 WHERE m.id=? AND x.doc=?""",
@@ -598,7 +627,9 @@ def apply(db, did, body, adapter, *, typed=None):
             )
             or (
                 row["evidence_type"] != "typed"
-                and evidence_labels(selected, edits, json.loads(row["quotes"]), row["instruction"])
+                and evidence_labels(
+                    selected, edits, json.loads(row["quotes"]), row["instruction"], row["text"]
+                )
                 is not None
             ),
             "This value needs clearer evidence. Review the source again.",
@@ -646,14 +677,22 @@ def apply(db, did, body, adapter, *, typed=None):
             else:
                 docs[d]["overlay"][key] = value
         approvals.append(row)
+    for row in approvals:
+        check(
+            typed == row["id"]
+            or comparison_current(
+                db, row["doc"], json.loads(row["targets"]), json.loads(row["changes"]), working=docs
+            ),
+            "The comparison table changed. Check both values before applying.",
+            409,
+        )
     # A single SQLite write transaction wraps validation, rendering and the entire commit.
     batch = None
     for d, doc in docs.items():
         version = doc["version"] + 1
         after = json.dumps(doc["overlay"])
         db.execute("UPDATE documents SET version=?,overlay=? WHERE id=?", (version, after, d))
-        if len(docs) > 1 or doc["adapter"] == "docx":
-            working_copy(db, d)
+        working_copy(db, d)
         rowid = db.execute(
             """INSERT INTO changesets(doc,version,before,after,approvals,created,batch)
                         VALUES(?,?,?,?,?,?,?)""",
@@ -796,9 +835,7 @@ def state(db, did, provider, watcher, *, include_structure=True):
             )
         ],
         "reservations": requests,
-        "linkNotes": [
-            r["message"] for r in db.execute("SELECT message FROM link_notes WHERE doc=?", (did,))
-        ],
+        "linkNotes": [r["message"] for r in db.execute("SELECT message FROM link_notes WHERE doc=?", (did,))],
         "matches": [m for m in extra if m["doc"] == did] + proposals(db, did),
         "history": history,
     }

@@ -30,9 +30,7 @@ def frame(text):
     if not m:
         return None
     label, separator, value, end = m.groups()
-    if len(value.split()) > 6 or re.search(
-        r"(?i)\b(and|but|or|versus|because|compared|than)\b|[.]\s", value
-    ):
+    if len(value.split()) > 6 or re.search(r"(?i)\b(and|but|or|versus|because|compared|than)\b|[.]\s", value):
         return None
     if NUMBER.search(value) and value_shape(value) == "text":
         return None
@@ -42,6 +40,33 @@ def frame(text):
 def cell_position(key):
     m = re.fullmatch(r"(.+)/r(\d+)c(\d+)", key)
     return (m[1], int(m[2]), int(m[3])) if m else None
+
+
+def cell_labels(values, key):
+    cell = cell_position(key)
+    if not cell:
+        return ()
+    table, row, col = cell
+    if not row or not col:
+        return ()
+    return tuple(values.get(k, "").strip() for k in (f"{table}/r{row}c0", f"{table}/r0c{col}"))
+
+
+def comparison_score(values, comparison):
+    """Recover a unique peer score from the current working copy, never the old preview."""
+    subject, peer, _ = comparison
+    scores = []
+    for key in values:
+        labels = cell_labels(values, key)
+        if not labels or labels[0].casefold() != subject.casefold() or "accuracy" not in tokens(labels[1]):
+            continue
+        table, row, col = cell_position(key)
+        other = 3 - row
+        if row not in (1, 2) or f"{table}/r3c0" in values:
+            continue
+        if values.get(f"{table}/r{other}c0", "").strip().casefold() == peer.casefold():
+            scores.append(values.get(f"{table}/r{other}c{col}", "").strip())
+    return scores[0] if len(scores) == 1 and value_shape(scores[0]) == "percent" else ""
 
 
 def labels(items, values):
@@ -141,9 +166,7 @@ def discover(docs, did, key, instruction, occupied):
 
         def image_id(doc, k, item):
             return (
-                doc["overlay"].get(k, {}).get("picture")
-                if k in doc["overlay"]
-                else item.get("imageIdentity")
+                doc["overlay"].get(k, {}).get("picture") if k in doc["overlay"] else item.get("imageIdentity")
             )
 
         media = image_id(origin, key, seed)
@@ -266,6 +289,8 @@ def compose(target, value, quotes, request):
     """Format a verified fact using local context. A missing comparison never invents a peer score."""
     if "comparison" in target:
         name, peer, baseline = target["comparison"]
+        if not baseline:
+            return None, None
         proof = check_value(baseline, quotes, peer + " test accuracy")
         if not proof or value_shape(value) != "percent":
             return None, None

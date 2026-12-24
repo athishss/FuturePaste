@@ -2,7 +2,7 @@
 
 Choose one place in PowerPoint or Word and describe what belongs there. FuturePaste searches the imported working copies on this computer for related fields. When evidence arrives, review the proposed changes together. A later correction reopens the same places for approval.
 
-**[24 December 2026 handover](docs/FuturePaste-Handover-2026-12-24.md)** covers the latest synthetic results, interrupted checks and a known issue where a date can be attributed to the wrong project. Also available in [Word](docs/FuturePaste-Handover-2026-12-24.docx) and [PDF](docs/FuturePaste-Handover-2026-12-24.pdf).
+**[Pilot reliability update](docs/pilot.md#reliability-checks-after-the-december-handover)** covers the wrong-project date fix, reordered slides, source corrections and refreshed tables. The [24 December 2026 handover](docs/FuturePaste-Handover-2026-12-24.md) records the earlier evaluation, including interrupted checks. Also available in [Word](docs/FuturePaste-Handover-2026-12-24.docx) and [PDF](docs/FuturePaste-Handover-2026-12-24.pdf).
 
 Start with the [pilot checklist and changes since the initial release](docs/pilot.md). Read the **[project handover](HANDOVER.md)** for the original product vision, the live AI design, the changes by milestone, the code map, verification evidence and remaining work. Also available in [Word](docs/FuturePaste-Handover.docx) and [PDF](docs/FuturePaste-Handover.pdf).
 

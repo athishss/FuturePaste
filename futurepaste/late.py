@@ -34,7 +34,7 @@ def check_preview(body, mid, request):
 def related_match(db, rid):
     # Order by actual approval, not source creation time. Never look back past a newer decision.
     return db.execute(
-        """SELECT m.*,s.digest,s.name,s.folder,s.method,s.seen,s.active AS live,
+        """SELECT m.*,s.digest,s.name,s.folder,s.method,s.seen,s.text,s.active AS live,
         f.enabled,f.path FROM changesets h JOIN json_each(h.approvals) a
         JOIN matches m ON m.id=a.value JOIN sources s ON s.id=m.source JOIN folders f ON f.id=s.folder
         WHERE m.reservation=? ORDER BY h.id DESC LIMIT 1""",
@@ -70,13 +70,15 @@ def update_pending(db, rid, selected, request):
     from .engine import evidence_labels
 
     for m in db.execute(
-        "SELECT * FROM matches WHERE reservation=? AND state IN ('ready','conflict')", (rid,)
+        """SELECT m.*,s.text FROM matches m JOIN sources s ON m.source=s.id
+        WHERE reservation=? AND state IN ('ready','conflict')""",
+        (rid,),
     ).fetchall():
         quotes = json.loads(m["quotes"])
         keys = {t["anchor"] for t in selected}
         current = {k: v for k, v in json.loads(m["changes"]).items() if k in keys}
         changes = expand(selected, current, quotes, request)
-        if changes and evidence_labels(selected, changes, quotes, request) is not None:
+        if changes and evidence_labels(selected, changes, quotes, request, m["text"]) is not None:
             db.execute("UPDATE matches SET changes=? WHERE id=?", (json.dumps(changes), m["id"]))
         else:
             db.execute(
@@ -157,7 +159,7 @@ def on_import(db, did, watcher):
 
 def replay(db, rid, did, parent_id, watcher):
     """Rebuild a local proposal only from a current, still-approved primary answer."""
-    from .engine import current_values, destination, document, evidence_labels
+    from .engine import comparison_current, current_values, destination, document, evidence_labels
 
     parent = related_match(db, rid)
     if (
@@ -198,8 +200,8 @@ def replay(db, rid, did, parent_id, watcher):
     changes = expand(base + extra, old, quotes, req["instruction"])
     if not changes:
         return None
-    labels = evidence_labels(base + extra, changes, quotes, req["instruction"])
-    if labels is None:
+    labels = evidence_labels(base + extra, changes, quotes, req["instruction"], parent["text"])
+    if labels is None or not comparison_current(db, req["doc"], base + extra, changes):
         return None
     existing = current_values(document(db, did))
     if any(
@@ -207,6 +209,7 @@ def replay(db, rid, did, parent_id, watcher):
         for t in extra
     ):
         return None
+    held = any(t["anchor"] not in changes for t in extra)
     changes = {
         t["anchor"]: changes[t["anchor"]]
         for t in extra
@@ -231,7 +234,8 @@ def replay(db, rid, did, parent_id, watcher):
         state="ready",
         evidence_type="reused",
         revision=revision(req),
-        reason="Previously approved evidence. Only new places in this file will change.",
+        reason="Previously approved evidence. Only new places in this file will change."
+        + (" Comparison held. The source did not confirm both percentages." if held else ""),
     )
 
 

@@ -150,9 +150,7 @@ def routes(workspace):
             source = "atlas.pptx" if picture else "evaluation.pptx"
             title = "Atlas chart" if picture else "Model evaluation"
             data = (Path(__file__).parents[1] / "samples" / source).read_bytes()
-            return dict(
-                id=engine.add_document(db, title + " · Example.pptx", data, watcher=workspace.source)
-            )
+            return dict(id=engine.add_document(db, title + " · Example.pptx", data, watcher=workspace.source))
 
     @bp.post("/api/documents/<int:did>/discover")
     def discover(did):
@@ -181,8 +179,37 @@ def routes(workspace):
                 late.exclude(db, rid, body())
             else:
                 check(action == "retry", "Unknown action.")
-                db.execute("UPDATE reservations SET error='' WHERE id=?", (rid,))
-                db.execute("DELETE FROM matches WHERE reservation=? AND state='error'", (rid,))
+                mid = body().get("match")
+                check(
+                    engine.policy(db)["cloud"] and workspace.provider.configured,
+                    "Processing is paused. The failed check has been kept.",
+                    409,
+                )
+                if mid is None:
+                    check(
+                        db.execute(
+                            "UPDATE reservations SET error='' WHERE id=? AND active AND error!=''", (rid,)
+                        ).rowcount,
+                        "Select the specific failed check to retry.",
+                        409,
+                    )
+                else:
+                    check(type(mid) is int, "Choose a failed check.")
+                    row = db.execute(
+                        """SELECT s.name,s.digest,f.path FROM matches m
+                        JOIN reservations r ON r.id=m.reservation JOIN sources s ON s.id=m.source
+                        JOIN folders f ON f.id=s.folder
+                        WHERE m.id=? AND r.id=? AND r.active AND r.plan IS NOT NULL
+                          AND m.state='error' AND s.active AND f.enabled AND f.cloud
+                          AND (s.method='' OR f.image_cloud)""",
+                        (mid, rid),
+                    ).fetchone()
+                    check(
+                        row and workspace.source.current(row),
+                        "Check the source and folder permissions. The failed check has been kept.",
+                        409,
+                    )
+                    db.execute("DELETE FROM matches WHERE id=?", (mid,))
         return dict(saved=True)
 
     @bp.post("/api/documents/<int:did>/review")

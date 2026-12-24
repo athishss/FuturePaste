@@ -287,17 +287,22 @@ class PowerPoint(Locations):
             with ZipFile(BytesIO(raw)) as z:
                 validate_package(z)
             doc = Presentation(BytesIO(raw))
-            check(0 < len(doc.slides) <= 250, "Choose a PowerPoint deck with 1–250 slides.")
+            # python-pptx renumbers ZIP parts on first access to doc.slides.
+            # We patch the original ZIP, so walk its relationships directly.
+            ids = doc.part._element.get_or_add_sldIdLst()
+            check(0 < len(ids) <= 250, "Choose a PowerPoint deck with 1–250 slides.")
             index = dict(
                 adapter="pptx",
+                originalParts=True,
                 w=doc.slide_width.pt,
                 h=doc.slide_height.pt,
-                slides=[slide_index(s, i) for i, s in enumerate(doc.slides, 1)],
+                slides=[slide_index(doc.part.related_slide(s.rId), i) for i, s in enumerate(ids, 1)],
             )
             check(
                 index["w"] > 0
                 and index["h"] > 0
-                and len({s["id"] for s in index["slides"]}) == len(doc.slides),
+                and len({s["id"] for s in index["slides"]}) == len(ids)
+                and len({s["part"] for s in index["slides"]}) == len(ids),
                 "Invalid slide identifiers or dimensions.",
             )
             return index
@@ -309,6 +314,10 @@ class PowerPoint(Locations):
     def render(self, raw, index, replacements):
         if not replacements:
             return raw
+        if not index.get("originalParts"):
+            # Legacy workspaces retain stable slide/shape IDs but their part
+            # names can describe display order. Recover from the original.
+            index = self.inspect(raw)
         by_part = {}
         allowed = targets(index)
         for key, value in replacements.items():

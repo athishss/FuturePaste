@@ -31,7 +31,7 @@ METRIC = re.compile(
     r"(?i)\b(?:accuracy|precision|recall|sensitivity|specificity|loss|latency|throughput|revenue|profit|revenue growth|cost|margin)\b"
 )
 DENIAL = re.compile(
-    r"(?i)\b(?:did(?:n't| not)|does(?:n't| not)|never|has(?:n't| not)|haven't|cannot|failed to|fell short of|wasn't|isn't|was not|is not|not yet|no longer|not (?:reach|achieve|score|submitted|available)|(?:ignore|disregard|discard|retract) (?:this|that|the (?:previous|above)) (?:value|result|score|figure|number)|incorrect|invalid|retracted)\b"
+    r"(?i)\b(?:did(?:n't| not)|does(?:n't| not)|never|has(?:n't| not)|haven't|cannot|failed to|fell short of|wasn't|isn't|was not|is not|not yet|no longer|not (?:reach|achieve|score|submitted|available|launch|scheduled|on|approved|confirmed)|won't|will not|(?:ignore|disregard|discard|retract) (?:this|that|the (?:previous|above)) (?:value|result|score|figure|number)|incorrect|invalid|retracted)\b"
 )
 NAME = re.compile(r"\b[A-Z][a-z]{1,}\b")
 NAME_STOP = set(
@@ -47,7 +47,10 @@ def primary_subject(request):
             for m in NAME.finditer(request)
             if m[0].lower() not in NAME_STOP
             and (
-                re.match(r"(?i)(?:['’]s\b|\s+(?:score|accuracy|result|grade|date)\b)", request[m.end() :])
+                re.match(
+                    r"(?i)(?:['’]s\b|\s+(?:score|accuracy|result|grade|date|launch|release|ship|deadline)\b)",
+                    request[m.end() :],
+                )
                 or re.search(r"(?i)\b(?:for|by|about|of|report|show|give|update)\s+$", request[: m.start()])
             )
         ]
@@ -63,6 +66,105 @@ def subjects_in(text, subject):
     if subject and not ENTITY.fullmatch(subject):
         return list(re.finditer(r"\b" + re.escape(subject) + r"\b", text, re.I))
     return list(ENTITY.finditer(text))
+
+
+FIELD_LINE = re.compile(r"""[ \t]*["']?([\w -]+)["']?[ \t]*:[ \t]*["']?([^"'\n,{}]+?)["']?,?[ \t]*""")
+SECONDARY = re.compile(
+    r"(?i)\b(?:backup|alternative|proposed|tentative|previous|original|cancelled|canceled|pending)\b"
+)
+
+
+LAUNCH_EVENT = re.compile(
+    r"(?i)\b(?:launch(?:ed|es|ing)?|release[ds]?|ships?|shipped|roll[ -]?out|(?:go|goes|went) live)\b"
+)
+
+
+def dated_clauses(quote, subject, request):
+    """Accept prose in its own clause, or two consecutive fields in one record."""
+    launch = subject and LAUNCH_EVENT.search(request)
+    lines = quote.splitlines()
+    for index, line in enumerate(lines):
+        for clause in CLAUSE.split(line):
+            if launch and not LAUNCH_EVENT.search(clause.replace("_", " ")):
+                continue
+            if not subject:
+                yield clause
+                continue
+            names = {m[0].casefold() for m in subjects_in(clause, subject)}
+            if names == {subject}:
+                if not ENTITY.fullmatch(subject):
+                    others = {m[0].casefold() for m in NAME.finditer(clause)} - NAME_STOP - {subject}
+                    if others:
+                        continue
+                if not SECONDARY.search(clause.replace("_", " ")):
+                    yield clause
+        if index == 0:
+            continue
+        owner = FIELD_LINE.fullmatch(lines[index - 1])
+        field = FIELD_LINE.fullmatch(line)
+        if not owner or not field or owner[2].strip().casefold() != subject:
+            continue
+        key = field[1].replace("_", " ").replace("-", " ")
+        if (
+            re.search(r"(?i)\b(?:date|launch|deadline|release|day)\b", key)
+            and (not launch or LAUNCH_EVENT.search(key))
+            and not SECONDARY.search(key)
+            and (DAY.fullmatch(field[2]) or ISO.fullmatch(field[2]))
+            and len(set(dates(quote))) == 1
+        ):
+            yield field[2]
+
+
+def genuine_quotes(quotes, source):
+    """Verify boundaries against locally parsed text, including for saved previews."""
+    for q in quotes:
+        if not q or q not in source:
+            return False
+        left = r"(?<![\d.,+\-−])" if q[0].isdigit() else ""
+        right = r"(?!\d|[.,]\d|%|\s+percent\b)" if q[-1].isdigit() else ""
+        if (left or right) and not re.search(left + re.escape(q) + right, source, re.I):
+            return False
+    return True
+
+
+def date_conflict(quotes, source):
+    # A quote ending before the next key can hide a second date in the same record.
+    for q in quotes:
+        if not (DAY.search(q) or ISO.search(q)) or "\n" not in q or ":" not in q:
+            continue
+        start = source.find(q)
+        end = start + len(q)
+        before = max(source.rfind(sep, 0, start) for sep in ("{", "}", "\n\n"))
+        after = min(
+            (i for sep in ("{", "}", "\n\n") if (i := source.find(sep, end)) >= 0), default=len(source)
+        )
+        if len(set(dates(source[before + 1 : after]))) > 1:
+            return True
+    return False
+
+
+def picture_approval(request, quotes, source):
+    """When approval is requested, evidence about an earlier picture is insufficient."""
+    if not re.search(r"(?i)\bapproved\b", request):
+        return True
+    if re.search(r"(?i)\b(?:not (?:yet |been )?approved|unapproved|pending|awaiting)\b", source):
+        return False
+    cited = "\n".join(quotes)
+    if not re.search(r"(?i)\bapproved\b", cited):
+        return False
+    if not re.search(
+        r"(?i)\b(?:correct\w*|replac\w*|revised|supersed\w*|earlier|previous|old|original)\b", source
+    ):
+        return True
+    # "Correction to the approved chart" names the old item. Require
+    # approval of the replacement itself in a single cited statement.
+    return any(
+        re.search(r"(?i)\bapproved (?:new|replacement|revised|corrected)\b", clause)
+        or re.search(
+            r"(?i)\b(?:new|replacement|revised|corrected)\b.{0,160}\b(?:is|was|has been) approved\b", clause
+        )
+        for clause in CLAUSE.split(cited)
+    )
 
 
 def current_dates(clause):
@@ -124,6 +226,21 @@ def equivalent(want, present, context):
     )
 
 
+def numeric_clauses(evidence, subject):
+    """Keep adjacent metric fields usable without pairing unrelated prose."""
+    lines = evidence.splitlines()
+    for i, line in enumerate(lines):
+        if i and subject:
+            owner = FIELD_LINE.fullmatch(lines[i - 1])
+            field = FIELD_LINE.fullmatch(line)
+            if owner and owner[2].strip().casefold() == subject and field and NUMBER.fullmatch(field[2]):
+                key = field[1].replace("_", " ").replace("-", " ")
+                if METRIC.search(key) and not SECONDARY.search(key):
+                    yield f"{owner[2]} {key}: {field[2]}"
+                    continue
+        yield from CLAUSE.split(line)
+
+
 def supported_number(want, evidence, subject, context):
     """Keep subjects paired with values even when both appear in one quoted sentence."""
     found = set()
@@ -131,9 +248,9 @@ def supported_number(want, evidence, subject, context):
         m[0].lower()
         for m in METRIC.finditer(re.split(r"(?i)\b(?:reject|exclude|ignore|instead of)\b", context)[0])
     }
-    known = subjects_in(evidence, subject)
     person = subject and not ENTITY.fullmatch(subject)
-    for clause in CLAUSE.split(evidence):
+    clauses = list(numeric_clauses(evidence, subject))
+    for index, clause in enumerate(clauses):
         if re.search(r"(?i)\btest\b", context) and re.search(
             r"(?i)\b(?:validation|training|calibration)\b", clause
         ):
@@ -168,10 +285,19 @@ def supported_number(want, evidence, subject, context):
                     owner = before[-1] if before else entities[0]
                 if owner[0].casefold() != subject:
                     continue
-            elif subject and not known:
-                continue
-            elif subject and len(set(named(evidence))) > 1:
-                continue
+            elif subject:
+                # A chart caption can name its subject immediately before
+                # the metric. Do not inherit it from arbitrary earlier prose.
+                heading = clauses[index - 1] if index else ""
+                if (
+                    not re.fullmatch(
+                        r"(?i)(?:correction to the )?" + re.escape(subject) + r" (?:chart|figure|table)[.:]?",
+                        heading.strip(),
+                    )
+                    or not clause_metrics
+                    or len(set(named(evidence))) != 1
+                ):
+                    continue
             if (
                 re.match(
                     r"\s*(?:kg|g|km|ms|seconds?|hours?|days?|USD|EUR|points?)\b", clause[m.end() :], re.I
@@ -230,14 +356,7 @@ def check_value(value, quotes, request="", fmt=""):
         y, m, d = parsed[0]
         possible = set()
         for i, q in enumerate(quotes):
-            in_quote = {e[0].casefold() for e in subjects_in(q, primary)} if primary else set()
-            carries_subject = bool(primary and in_quote == {primary})
-            for clause in CLAUSE.split(q):
-                if primary:
-                    named_here = {e[0].casefold() for e in subjects_in(clause, primary)}
-                    # Structured text can put the subject and date in adjacent fields or lines.
-                    if named_here != {primary} and not (carries_subject and not named_here):
-                        continue
+            for clause in dated_clauses(q, primary, request):
                 for yy, mm, dd in current_dates(clause):
                     possible.add((yy, mm, dd))
                     if (mm, dd) == (m, d) and (y is None or y == yy):
@@ -272,7 +391,13 @@ def check_value(value, quotes, request="", fmt=""):
                 return None
         elif compare:
             a, first, verb, b, second = compare.groups()
-            if a.casefold() == b.casefold() or (primary and primary not in (a.casefold(), b.casefold())):
+            pair = {a.casefold(), b.casefold()}
+            if len(pair) != 2 or not set(named(request + " " + fmt)) <= pair:
+                return None
+            # Ranking ambiguous metrics by the larger number can reverse the conclusion.
+            if verb.lower() not in ("ties", "matches") and re.search(
+                r"(?i)\b(?:cost|latency|loss|error|time|duration)\b", context
+            ):
                 return None
             if not scalar(first, a.casefold()) or not scalar(second, b.casefold()):
                 return None

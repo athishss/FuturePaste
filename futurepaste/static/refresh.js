@@ -43,7 +43,11 @@ export async function reviewLatest(file, { id, documentName, btn, pictureTag, ru
       display.dataset.key = field.value
       let note = ''
       if (o && r.approved) {
-        if (o.signature === r.approved) note = '<b>Already up to date</b>'
+        if (r.comparisonChanged && o.signature !== r.approved)
+          note =
+            '<label>The comparison table changed. The earlier summary stays in the backup.<select required data-conflict><option value="">Review the comparison</option><option value="incoming">Keep incoming text</option></select></label>'
+        else if (r.comparisonChanged) note = '<b>The comparison table changed. Check the existing summary before sharing.</b>'
+        else if (o.signature === r.approved) note = '<b>Already up to date</b>'
         else if (o.signature === r.original) note = '<b>Keeping your approved update</b>'
         else
           note =

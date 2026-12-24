@@ -23,6 +23,7 @@ const pending = (m) =>
 const instruction = (id) => data.reservations.find((r) => r.id === id)
 const fileCache = new Map()
 let editingFrom = null
+let continueDiscovery = true
 let draftVersions = {}
 let stamp = ''
 const versions = () => Object.fromEntries(data.documents.map((d) => [d.id, d.version]))
@@ -132,6 +133,7 @@ const reset = () => {
   sharing = {}
   linkTo = null
   editingFrom = null
+  continueDiscovery = true
   draftVersions = {}
 }
 function heading(title, actions = '') {
@@ -313,6 +315,7 @@ function panel() {
   const edit = `<form id="reserve"><label>What should appear here?
     <textarea required maxlength="1200" rows="4" id="prompt" placeholder="${hasPictures ? 'When the approved Atlas chart arrives, place it here.' : 'When the final test results arrive, show Model B’s accuracy as a percentage.'}">${esc(draft)}</textarea></label>
     ${auto ? related.markup() : ''}
+    ${linkTo && instruction(linkTo)?.targets[0]?.discover && instruction(linkTo).targets[0].anchor === selected[0] ? `<label class="tick"><input id="continue-related" type="checkbox" ${continueDiscovery ? 'checked' : ''}>Find related places in files imported later</label>` : ''}
     <div class="row"><b>Destinations · ${selected.length}</b>${btn('clear', 'Clear', '', 'text secondary')}</div>
     ${selected
       .map((k) => {
@@ -354,6 +357,8 @@ function panel() {
         .join('') || '<p class="note">Your future requests will appear here.</p>'
     }`
   if (!selected.length) return
+  const later = $('#continue-related')
+  if (later) later.onchange = () => (continueDiscovery = later.checked)
   const suggest = () => {
     if (auto) related.update($('.discovery'), find(selected[0]), draft, draftVersions[find(selected[0]).doc])
   }
@@ -376,6 +381,7 @@ function panel() {
         version: draftVersions[primary],
         versions: { ...versions(), ...draftVersions },
         ...(auto ? related.payload() : {}),
+        ...(linkTo ? { continueDiscovery: !!$('#continue-related')?.checked } : {}),
         instruction: draft,
         replaces: linkTo,
         editingFrom,
@@ -400,6 +406,7 @@ function reservation(id) {
     `<p>${esc(r.instruction)}</p>
     ${r.plan ? `<h3>AI interpretation</h3><p>${esc(r.plan.subject)}</p><ul>${r.plan.requirements.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}
     <h3>Linked destinations</h3>${r.targets.map((t) => btn('locate', esc(`${fileName(find(t.anchor).doc)} · ${locationText(find(t.anchor))} · ${value(find(t.anchor)) || find(t.anchor).name}`), 'chevron', 'batch', t.anchor) + `<small>${t.reason ? 'Found locally · ' + esc(t.reason) + ' · ' : ''}${esc(t.format || 'Use the main instruction')} · ${t.kind === 'picture' ? 'Local picture' : t.context !== undefined ? 'Context authorised' : 'Context private'}</small>`).join('')}
+    ${r.targets.filter((t) => t.added).map((t) => btn('exclude', 'Exclude ' + esc(fileName(find(t.anchor).doc) + ' · ' + locationText(find(t.anchor))), '', 'text secondary', t.anchor)).join('')}
     ${r.error ? `<p>${esc(r.error)}</p>${btn('retry', 'Retry interpretation', '', '', id)}` : ''}
     <p>Updating or stopping a reservation keeps approved edits and closes pending suggestions. An update checks eligible sources again.</p>
     <div class="footer">${btn('cancel', 'Stop', '', '', id)}${btn('extend', 'Edit & link', 'plus', '', id)}${btn('page', 'Review', 'check', 'primary', 'Review')}</div>`,
@@ -565,7 +572,7 @@ function review() {
        ${groupDetails(m)}
        ${!m.enabled ? '<p>Resume folder monitoring before applying changes.</p>' : ''}
        ${!actionable && m.state !== 'error' ? '<p>Save a clearer or complete revision in the folder to continue.</p>' : ''}
-       <div class="footer">${btn('decline', 'Dismiss', '', '', m.id)}${m.enabled && m.editableGroups?.length ? btn('typeAnswer', 'Type my own', 'edit', '', m.id) : ''}${m.state === 'error' ? btn('retry', 'Retry', '', '', m.reservation) : ''}
+       <div class="footer">${btn('decline', 'Dismiss', '', '', m.id)}${m.enabled && m.editableGroups?.length ? btn('typeAnswer', 'Type my own', 'edit', '', m.id) : ''}${m.state === 'error' && m.enabled ? btn('retryMatch', 'Retry this check', '', '', m.id) : ''}
        ${actionable ? btn('preview', 'Preview', 'slide', '', m.id) + btn(m.state === 'conflict' ? 'resolve' : 'apply', m.state === 'conflict' ? 'Choose this source' : changeGroups(m).length > 1 ? (changeGroups(m).length === 2 ? 'Approve both files' : 'Approve all ' + changeGroups(m).length + ' files') : 'Approve & apply', 'check', 'primary', m.id) : ''}</div>
      </div>`
      })
@@ -708,9 +715,9 @@ async function handle(action, v) {
     if (action === 'locate') document.querySelector(`.slot[data-val="${v}"]`)?.focus()
   }
   if (action === 'select') {
-    related.reset()
     const reserved = owner(v)
     if (reserved && reserved.id !== linkTo) return reservation(reserved.id)
+    related.reset()
     if (selected.includes(v)) {
       selected = selected.filter((k) => k !== v)
       delete formats[v]
@@ -742,6 +749,11 @@ async function handle(action, v) {
     editor()
     $('#requests').scrollTop = 0
     notify('Select any additional destinations, then save. Reconfirm shared context.')
+  }
+  if (action === 'retryMatch') {
+    const m = data.matches.find((item) => item.id === id)
+    await api('/api/reservations/' + m.reservation, { action: 'retry', match: id })
+    await refresh()
   }
   if (action === 'cancel' || action === 'retry') {
     await api('/api/reservations/' + id, { action })

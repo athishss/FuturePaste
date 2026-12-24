@@ -8,6 +8,7 @@ from .core import database, now
 from .dependencies import COMPARISON
 from .engine import policy, reservation_values
 from .provider import ProviderError
+from .sources import DUPLICATE
 
 
 def record(db, rid, sid, state, reason="", changes=None, quotes=None, evidence_type=""):
@@ -136,8 +137,9 @@ class Processor:
             if s:
                 duplicate = db.execute(
                     """SELECT 1 FROM matches m JOIN sources v ON v.id=m.source
-                   WHERE m.reservation=? AND v.digest=? AND v.active AND v.folder=? AND m.state!='error'""",
-                    (r["id"], s["digest"], s["folder"]),
+                   WHERE m.reservation=? AND v.digest=? AND v.active AND v.folder=? AND m.state!='error'
+                     AND NOT (m.state='ignored' AND m.reason=?)""",
+                    (r["id"], s["digest"], s["folder"], DUPLICATE),
                 ).fetchone()
         payload = ai.instruction(r)
         limit = p["budget"]
@@ -153,9 +155,7 @@ class Processor:
                 plan = json.loads(r["plan"])
                 payload["conditions"] = plan["requirements"]
                 snippet = (
-                    ai.extract(
-                        s["text"], r["instruction"], plan, limit - len(ai.encode(payload, limit)) - 32
-                    )
+                    ai.extract(s["text"], r["instruction"], plan, limit - len(ai.encode(payload, limit)) - 32)
                     if not duplicate
                     else ""
                 )
@@ -164,7 +164,7 @@ class Processor:
                         "ignored",
                         {},
                         [],
-                        "Duplicate content" if duplicate else "Local filter found no matching passage",
+                        DUPLICATE if duplicate else "Local filter found no matching passage",
                     )
                 elif ai.COMMAND.search(s["text"]):
                     result = (
@@ -205,6 +205,7 @@ class Processor:
                         json.loads(r["targets"]),
                         s["digest"] if s["method"] else None,
                         request=r["instruction"],
+                        source=s["text"],
                     )
                 else:
                     result = ai.validate_plan(response)
@@ -215,7 +216,7 @@ class Processor:
         finally:
             self.busy = False
         with database(self.path, True) as db:
-            keep = permitted(db, p["epoch"], r, s)
+            keep = permitted(db, p["epoch"], r, s) and (s is None or self.source.current(s))
             if log_id:
                 outcome = "discarded" if not keep else "failed" if error else "received"
                 db.execute("UPDATE ai_log SET outcome=? WHERE id=?", (outcome, log_id))

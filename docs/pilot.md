@@ -16,6 +16,26 @@ The first milestone is to make a missing fact easy to reserve and safe to correc
 - **Typed by you**. A single active text proposal with valid source quotes can be reviewed manually, including a held answer. Check the quote, type the answer, preview the complete group and approve. Identical outputs share one entry. A comparison has its own entry. This path checks versions, current source bytes and text safety. It cannot be invoked through bulk approval. It never creates a synthetic quote or substitutes another picture.
 - **Misses**. Inbox shows the last 100 unmatched checks on active sources and reservations. It distinguishes skipped excerpts, duplicate content and model decisions. Files without any eligible reservation can still appear only in Source history. Monitoring still requires FuturePaste to be running.
 
+## Reliability checks after the December handover
+
+The original Atlas example now stays on hold. A separate check found that selecting only relevant lines from JSON could make a date in one record appear to belong to another. FuturePaste preserves gaps between excerpts and checks quoted passages against locally parsed source text. If the passage itself cannot be verified, supply a clearer source. An individual text override still requires a genuine quote.
+
+| Workflow | Verified behavior on synthetic inputs |
+| --- | --- |
+| [Dates, numbers and pictures](../tests/test_evidence_binding.py) | A launch date for Borealis cannot fill a pending Atlas date in the tested examples. A valid direct date or adjacent field pair works. The checks reject a comparison naming the wrong model and distinguish an approved replacement from a correction to an earlier approved chart. |
+| [Reordered slides](../tests/test_slide_order.py) | Two slides have identical placeholders. Editing text, a cell and an image changes only the selected slide, including with a saved index from an older workspace. |
+| [File monitoring and review](../tests/test_reliability.py) | Corrections can return to a previous value. A surviving copy can replace a missing pending source. The tested dismissals and undos stay closed. A changed file invalidates an in-flight result. Retrying one failed check leaves the others intact. |
+| [Refresh and undo](../tests/test_reliability.py) | A different row heading prevents automatic remapping. A changed comparison score blocks automatic reuse of the earlier summary. Refresh closes undo for an approval that depends on the refreshed file. |
+| [Browser interaction](../tests/workspace.cjs) | Inspecting another reservation preserves a draft’s discovery choice. The reservation dialog lets users remove places found in later imports, even before a proposal is ready. |
+
+### What still needs measurement
+
+In a synthetic workflow, one selection in PowerPoint found four more places across a deck and a Word report. One approval applied all five changes. A second approval applied the correction. Native PowerPoint and Word showed the expected scores and comparisons after each approval and the first undo. The second undo restored both original files byte for byte. There were no manually entered answers in that example.
+
+The [repeated-output experiment](../scripts/measure_reuse.py) reopened and checked 2, 20 and 200 destinations on 1, 10 and 100 slides. Each request description still had two distinct output formats and 241 bytes of variable JSON. This excludes model instructions, replies and transport overhead. The measurements establish reuse for identical outputs only. They do not measure provider costs or profitability.
+
+These checks used simulated decisions and locally generated files. The earlier interrupted live scenarios remain unverified. Evidence rules can still miss unfamiliar language and hold valid answers. A five-minute rescan supplements file events, but an intermediate version overwritten between observations may be lost. Compare real task effort, correction rates, repeated use and willingness to pay before making pricing or launch decisions.
+
 ## Before the pilot
 
 1. Observe five to ten potential participants doing their normal work. Ask for the last time they inserted a value late, how many files they had to revisit and who noticed a correction. Record frequency and baseline effort without collecting their files.
