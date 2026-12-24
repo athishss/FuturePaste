@@ -23,7 +23,9 @@ PAST = re.compile(r"(?i)\b(?:earlier|previous|prior|old|original|superseded|with
 
 
 COMPARATOR = re.compile(
-    r"(?i)\b(?:compared? (?:to|with)|versus|vs\.?|relative to|against|in comparison (?:to|with))\s+(?:the\s+)?$"
+    r"(?i)\b(?:compare(?:d)?"
+    r"(?:\s+(?:it|them|this|that|these|those|the\s+(?:models?|results?|scores?|values?)))?"
+    r"\s+(?:to|with|against)|versus|vs\.?|relative to|against|in comparison (?:to|with))\s+(?:the\s+)?$"
 )
 METRIC = re.compile(
     r"(?i)\b(?:accuracy|precision|recall|sensitivity|specificity|loss|latency|throughput|revenue|profit|revenue growth|cost|margin)\b"
@@ -228,9 +230,14 @@ def check_value(value, quotes, request="", fmt=""):
         y, m, d = parsed[0]
         possible = set()
         for i, q in enumerate(quotes):
+            in_quote = {e[0].casefold() for e in subjects_in(q, primary)} if primary else set()
+            carries_subject = bool(primary and in_quote == {primary})
             for clause in CLAUSE.split(q):
-                if primary and {e[0].casefold() for e in subjects_in(clause, primary)} != {primary}:
-                    continue
+                if primary:
+                    named_here = {e[0].casefold() for e in subjects_in(clause, primary)}
+                    # Structured text can put the subject and date in adjacent fields or lines.
+                    if named_here != {primary} and not (carries_subject and not named_here):
+                        continue
                 for yy, mm, dd in current_dates(clause):
                     possible.add((yy, mm, dd))
                     if (mm, dd) == (m, d) and (y is None or y == yy):

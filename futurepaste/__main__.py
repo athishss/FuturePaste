@@ -7,14 +7,14 @@ from pathlib import Path
 from werkzeug.serving import make_server
 
 from .credentials import configure, read_key
-from .provider import ChatCompletions
+from .provider import Gemini
 from .server import build_app
 
 
 def main():
     parser = argparse.ArgumentParser(description="FuturePaste document workspace")
     parser.add_argument(
-        "--set-key", action="store_true", help="Save a new TokenRouter key using Windows DPAPI"
+        "--set-key", action="store_true", help="Save a new Gemini API key using Windows DPAPI"
     )
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--port", type=int, default=5118)
@@ -25,10 +25,10 @@ def main():
     options.data.mkdir(exist_ok=True, parents=True)
     if options.set_key:
         configure(options.data)
-        print("New key saved. Restart FuturePaste to load it.")
+        print("New Gemini API key saved. Restart FuturePaste to load it.")
         return
     key = secrets.token_urlsafe(32)
-    app = build_app(options.data / "workspace.sqlite3", key, ChatCompletions(read_key(options.data)))
+    app = build_app(options.data / "workspace.sqlite3", key, Gemini(read_key(options.data)))
     server = make_server("127.0.0.1", options.port, app, threaded=True)
     workspace = app.extensions["workspace"]
     workspace.start()

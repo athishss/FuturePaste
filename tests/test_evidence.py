@@ -64,8 +64,64 @@ def test_unresolved_evidence(source, value, req):
     assert not evaluate(dict(source=source, value=value, request=req, status="final"))
 
 
+def test_subject_and_date_in_adjacent_json_fields_are_accepted():
+    source = '  "product": "Atlas",\n  "confirmed_launch_date": "May 8",\n  "status": "approved"'
+    quote = '"product": "Atlas",\n  "confirmed_launch_date": "May 8"'
+    decision = dict(status="final", quotes=[quote], reason="Synthetic", changes=[dict(slot=1, value="May 8")])
+    result = ai.validate_match(
+        decision, source, [dict(anchor="date")], request="What is the confirmed launch date of Atlas?"
+    )
+    assert result[0] == "final" and result[1] == {"date": "May 8"}
+
+
+def test_adjacent_json_fields_with_two_dates_stay_held():
+    source = (
+        '  "product": "Atlas",\n  "confirmed_launch_date": "May 8",\n'
+        '  "backup_launch_date": "May 9"'
+    )
+    quote = source
+    decision = dict(status="final", quotes=[quote], reason="Synthetic", changes=[dict(slot=1, value="May 8")])
+    assert (
+        ai.validate_match(
+            decision, source, [dict(anchor="date")], request="What is the confirmed launch date of Atlas?"
+        )[0]
+        == "uncertain"
+    )
+
+
 def test_a_number_fragment_cannot_be_used_as_a_quote():
     decision = dict(status="final", quotes=["94%"], reason="Synthetic", changes=[dict(slot=1, value="94%")])
     assert (
         ai.validate_match(decision, "Received 194%.", [dict(anchor="x")], request="Rate")[0] == "uncertain"
+    )
+
+
+def test_compare_it_with_keeps_the_primary_subject():
+    request = (
+        "Use Model B's final held-out test accuracy. Reject validation results. "
+        "Compare it with Model A in the conclusions."
+    )
+    source = "The final, held-out test accuracy for Model B is 94%. Model A scored 91% on the same test set."
+    quotes = [
+        "The final, held-out test accuracy for Model B is 94%.",
+        "Model A scored 91% on the same test set.",
+    ]
+    decision = dict(
+        status="final",
+        quotes=quotes,
+        reason="Synthetic",
+        changes=[
+            dict(slot=1, value="94%"),
+            dict(slot=2, value="Model B (94%) leads Model A (91%)."),
+        ],
+    )
+    targets = [
+        dict(anchor="score", format="Percentage only"),
+        dict(anchor="conclusion", format="Compare with Model A in a sentence."),
+    ]
+    assert ai.validate_match(decision, source, targets, request=request) == (
+        "final",
+        {"score": "94%", "conclusion": "Model B (94%) leads Model A (91%)."},
+        quotes,
+        "Synthetic",
     )

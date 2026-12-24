@@ -410,7 +410,7 @@ function privacy() {
   modal(
     'Cloud AI settings',
     `<div class="info"><b>${esc(p.provider)}</b><p>${esc(p.model)}</p>
-    ${data.configured ? 'API key configured locally.' : 'Run Configure TokenRouter.cmd to set a new key, then restart FuturePaste.'}</div>
+    ${data.configured ? 'API key configured locally.' : 'Run Configure Gemini.cmd to set a new key, then restart FuturePaste.'}</div>
     <form id="policy"><label class="tick"><input id="enable" type="checkbox" ${p.cloud ? 'checked' : ''} ${!data.configured ? 'disabled' : ''}>Allow cloud AI for this workspace</label>
     <p>Enabling this sends saved instructions, output formats and any checked destination context for interpretation. Each folder needs separate permission. Provider charges may apply.</p>
     <label>Maximum user content per request, in characters<input type="number" id="budget" min="500" max="12000" required value="${p.budget}"></label>

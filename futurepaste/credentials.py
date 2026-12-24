@@ -1,4 +1,4 @@
-"""Only the launcher handles the TokenRouter secret. Windows DPAPI is scoped to this user."""
+"""Only the launcher handles the Gemini secret. Windows DPAPI is scoped to this user."""
 
 import ctypes
 import os
@@ -26,16 +26,16 @@ def protect(raw, encode):
 
 
 def configure(folder):
-    value = getpass("Enter a new TokenRouter API key (hidden): ").strip()
+    value = getpass("Enter a new Gemini API key (hidden): ").strip()
     if not value or not value.isascii() or any(c.isspace() for c in value):
         raise SystemExit("No valid key entered.")
-    (folder / "tokenrouter.dpapi").write_bytes(protect(value.encode(), True))
+    (folder / "gemini.dpapi").write_bytes(protect(value.encode(), True))
 
 
 def read_key(folder):
-    if value := os.environ.get("TOKENROUTER_API_KEY"):
+    if value := os.environ.get("GEMINI_API_KEY"):
         return value.strip()
-    file = folder / "tokenrouter.dpapi"
+    file = folder / "gemini.dpapi"
     if file.exists():
         try:
             return protect(file.read_bytes(), False).decode()

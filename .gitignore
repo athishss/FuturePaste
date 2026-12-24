@@ -36,6 +36,11 @@ workspace/
 !samples/*.docx
 !docs/FuturePaste-Handover.docx
 !docs/FuturePaste-Handover.pdf
+!docs/FuturePaste-Handover-2026-12-24.docx
+!docs/FuturePaste-Handover-2026-12-24.pdf
+
+# Private working draft superseded by the dated project handover.
+/docs/gemini-live-handover.md
 
 # Credentials and local configuration. No credentials in tracked examples.
 .env

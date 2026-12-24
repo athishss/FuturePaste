@@ -4,7 +4,7 @@ from flask import Flask, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 from .core import Problem, check
-from .provider import ChatCompletions
+from .provider import Gemini
 from .showcase import showcase
 from .workspace import Workspace, routes
 
@@ -14,7 +14,7 @@ def build_app(path, key, provider=None):
     app.config.update(
         MAX_CONTENT_LENGTH=50_000_000, TRUSTED_HOSTS=["127.0.0.1", "localhost"], MAX_FORM_PARTS=10
     )
-    workspace = Workspace(path, provider or ChatCompletions(""))
+    workspace = Workspace(path, provider or Gemini(""))
     app.extensions["workspace"] = workspace
     app.register_blueprint(routes(workspace))
 
